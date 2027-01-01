@@ -1,0 +1,259 @@
+//! The waiting loop: look, decide, act, pause, until this job holds everything it runs under.
+
+use std::collections::BTreeSet;
+use std::fs::File;
+use std::io;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crate::config::Policy;
+use crate::message::say;
+use crate::model::{DirKey, JobId, Lane, QueueId, ResourceName, SlotIndex, SlotNeed, TicketName};
+use crate::policy::{Decision, Pace, SlotState, TicketStep, Turn, View, Waiter, decide, gate};
+use crate::store::{LockState, Observer, Store, Ticket, clear_holder};
+use crate::sys;
+
+const FAST_LOOK: Duration = Duration::from_millis(50);
+const SLOW_LOOK: Duration = Duration::from_secs(1);
+/// A nested job that waited this long while no slot changed hands may be waiting for a job that waits for it.
+const STALLED_LOAN: Duration = Duration::from_secs(600);
+
+/// A slot of this job's own, or the loan of the slot of the job around it.
+pub struct Grant {
+    pub slot: SlotIndex,
+    pub lock: File,
+    pub lender: Option<JobId>,
+}
+
+/// Every lock a job runs under. Dropping it clears each file's text, then closes it, which frees the lock.
+pub struct Held {
+    /// `None` for a job that runs in the slot of the job around it.
+    pub grant: Option<Grant>,
+    pub resources: Vec<(ResourceName, File)>,
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        for lock in self.resources.iter().map(|(_, lock)| lock).chain(self.grant.iter().map(|grant| &grant.lock)) {
+            clear_holder(lock);
+        }
+    }
+}
+
+pub struct Acquired {
+    pub held: Held,
+    pub turn: Turn,
+    /// Seconds an overloaded machine kept a free slot closed to this job.
+    pub held_seconds: f64,
+}
+
+/// What this process waits for, and how it names itself in the queues.
+pub struct Want<'a> {
+    pub lane: Lane,
+    pub slot: SlotNeed,
+    pub wait_for: &'a BTreeSet<ResourceName>,
+    pub directory: DirKey,
+    pub tree_hidden: bool,
+}
+
+pub fn now_ns() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_nanos() as u64)
+}
+
+/// Waits until the job may run. An error means it cannot queue at all, as on a full disk.
+pub fn acquire(store: &Store, policy: &Policy, want: &Want) -> io::Result<Acquired> {
+    let arrived_ns = now_ns();
+    let waited_since = Instant::now();
+    let mut me = Waiter {
+        pid: sys::own_pid(),
+        lane: want.lane,
+        slot: want.slot,
+        wait_for: want.wait_for.clone(),
+        resource_ticket: None,
+        lane_ticket: None,
+        seen: Default::default(),
+    };
+    // One arrival time in every line, so all lines order two waiters the same way. Kept until the job may run.
+    let mut resource_tickets = Vec::new();
+    if !want.wait_for.is_empty() {
+        let name = TicketName { arrived_ns, dir: None, pid: me.pid };
+        for resource in want.wait_for {
+            resource_tickets.push(store.publish(&QueueId::Resource(resource.clone()), name.clone(), None)?);
+        }
+        me.resource_ticket = Some(name);
+    }
+    let lender = match want.slot {
+        SlotNeed::OwnOrLoan(lender) => Some(lender),
+        SlotNeed::Own | SlotNeed::Shared => None,
+    };
+    let mut lane_ticket: Option<Ticket> = None;
+    let mut published = 0;
+    let mut publish = |me: &mut Waiter, lane_ticket: &mut Option<Ticket>| -> io::Result<()> {
+        // A new name each time: a waiter slow to judge the last ticket would delete this one.
+        let name = TicketName {
+            arrived_ns: arrived_ns + published,
+            // Without the directory a ticket goes by arrival. Nested jobs do: a later one can wait for what
+            // an earlier one writes.
+            dir: lender.is_none().then_some(want.directory),
+            pid: me.pid,
+        };
+        published += 1;
+        *lane_ticket = Some(store.publish(&QueueId::Lane(want.lane), name.clone(), lender)?);
+        me.lane_ticket = Some(name);
+        Ok(())
+    };
+
+    let mut observer = Observer::new(store);
+    let mut told = false;
+    let mut held_seconds = 0.0;
+    let mut last_look = Instant::now();
+    let mut last_slots: Vec<SlotState> = Vec::new();
+    let mut slots_changed = Instant::now();
+    let mut warned_of_stall = false;
+    loop {
+        let view = observer.view(&me);
+        let is_held = want.slot != SlotNeed::Shared && gate::observe(&mut me.seen, &view, me.lane, policy);
+        if is_held {
+            held_seconds += last_look.elapsed().as_secs_f64();
+        }
+        last_look = Instant::now();
+        let pace = match decide(&view, &me, policy) {
+            Decision::Try { loan, slots, turn } => {
+                if let Some((held, turn)) =
+                    take(store, want, lender.filter(|_| loan), &slots, turn, &mut observer.denied)?
+                {
+                    if told {
+                        say(&got_message(&held, waited_since.elapsed()));
+                    }
+                    let turn = match &held.grant {
+                        Some(grant)
+                            if me
+                                .seen
+                                .get(&grant.slot)
+                                .is_some_and(|seen| seen.open_since != Some(seen.free_since)) =>
+                        {
+                            Turn::AfterHold
+                        }
+                        _ => turn,
+                    };
+                    return Ok(Acquired { held, turn, held_seconds });
+                }
+                if want.slot != SlotNeed::Shared && lane_ticket.is_none() {
+                    publish(&mut me, &mut lane_ticket)?;
+                }
+                Pace::Fast
+            }
+            Decision::Wait { pace, lane_ticket: step } => {
+                match step {
+                    TicketStep::Keep => {}
+                    TicketStep::Publish => publish(&mut me, &mut lane_ticket)?,
+                    TicketStep::Withdraw => {
+                        lane_ticket = None;
+                        me.lane_ticket = None;
+                    }
+                }
+                pace
+            }
+        };
+        if !told {
+            told = true;
+            if lender.is_none() && want.tree_hidden {
+                say(
+                    "this sandbox hides the process tree: a heavy job that starts this one with a cleared env and waits for it can wait forever",
+                );
+            }
+            say(&waiting_message(store, policy, want, &view, is_held));
+        }
+        if view.slots != last_slots {
+            last_slots = view.slots;
+            slots_changed = Instant::now();
+        }
+        if lender.is_some() && !warned_of_stall && slots_changed.elapsed() > STALLED_LOAN {
+            warned_of_stall = true;
+            say(
+                "waited 10 minutes for the slot of the job around this one while no slot changed hands: if that job waits for this one, neither can go on",
+            );
+        }
+        std::thread::sleep(match pace {
+            Pace::Fast => FAST_LOOK,
+            Pace::Slow => SLOW_LOOK,
+        });
+    }
+}
+
+/// Locks every resource in name order, then the loan, then the first free slot: all of it in one look, or
+/// nothing. A waiter never sleeps while it holds a lock it does not run under.
+fn take(
+    store: &Store,
+    want: &Want,
+    loan_of: Option<JobId>,
+    slots: &[SlotIndex],
+    turn: Turn,
+    denied: &mut BTreeSet<SlotIndex>,
+) -> io::Result<Option<(Held, Turn)>> {
+    let mut resources = Vec::new();
+    for name in want.wait_for {
+        match store.take(&store.resource_path(name))? {
+            Some(lock) => resources.push((name.clone(), lock)),
+            None => return Ok(None),
+        }
+    }
+    if want.slot == SlotNeed::Shared {
+        return Ok(Some((Held { grant: None, resources }, Turn::Shared)));
+    }
+    if let Some((lender, lock)) = loan_of.and_then(|lender| Some((lender, store.borrow(lender)?))) {
+        return Ok(Some((
+            Held { grant: Some(Grant { slot: lender.slot, lock, lender: Some(lender) }), resources },
+            Turn::Loan,
+        )));
+    }
+    for slot in slots {
+        match store.take(&store.slot_path(*slot)) {
+            Ok(Some(lock)) => {
+                store.renew_loan(*slot);
+                return Ok(Some((Held { grant: Some(Grant { slot: *slot, lock, lender: None }), resources }, turn)));
+            }
+            Ok(None) => {}
+            // A sandbox can deny a slot that no job used yet. The others are still there.
+            Err(_) => {
+                denied.insert(*slot);
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn got_message(held: &Held, waited: Duration) -> String {
+    let what = match &held.grant {
+        Some(grant) => format!("slot {}", grant.slot),
+        None => held.resources.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(" and "),
+    };
+    format!("got {what} after {:.0}s", waited.as_secs_f64())
+}
+
+fn waiting_message(store: &Store, policy: &Policy, want: &Want, view: &View, is_held: bool) -> String {
+    let resources = want.wait_for.iter().map(ResourceName::as_str).collect::<Vec<_>>().join(" and ");
+    if want.slot == SlotNeed::Shared {
+        return format!("waiting: one job at a time may use {resources}");
+    }
+    if !resources.is_empty() {
+        return format!("waiting: one job at a time may use {resources}, and it needs a free slot");
+    }
+    if is_held {
+        let reading = |value: Option<f64>| value.map_or("unknown".to_owned(), |value| format!("{value:.0}"));
+        return format!(
+            "waiting: the machine is overloaded (load {}, {}% of memory free), so a free slot opens after {:.0}s",
+            reading(view.machine.load1),
+            reading(view.machine.free_percent),
+            policy.hold_seconds
+        );
+    }
+    let slots = policy.layout.of(want.lane);
+    let busy: Vec<String> = slots
+        .iter()
+        .filter_map(|slot| match store.lock_state(&store.slot_path(*slot)) {
+            LockState::Held(Some(text)) => Some(text.line),
+            _ => None,
+        })
+        .collect();
+    format!("all {} slots busy, waiting ({})", slots.len(), busy.join("; "))
+}
