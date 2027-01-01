@@ -18,6 +18,16 @@ fn lanes(limiter: &Limiter) -> Vec<String> {
 }
 
 #[test]
+fn a_known_short_check_stays_in_the_normal_lane_when_the_move_is_turned_off() {
+    let config = "extra = 0\nauto_short = false\noverload = { hold_seconds = 0 }\n";
+    let limiter = with_go(2, "exit 0").configured(config);
+    for _ in 0..2 {
+        limiter.heavy(&["go", "test"]).expect_exit(0);
+    }
+    assert_eq!(lanes(&limiter), ["normal", "normal"]);
+}
+
+#[test]
 fn a_short_job_does_not_wait_behind_normal_jobs() {
     let limiter = Limiter::new(2);
     let mut holder = limiter.hold();

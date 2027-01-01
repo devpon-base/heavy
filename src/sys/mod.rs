@@ -175,16 +175,10 @@ pub fn clock_text() -> String {
 static CHILD: AtomicI32 = AtomicI32::new(0);
 static FIRST_STOP: AtomicI32 = AtomicI32::new(0);
 
-/// Whether Ctrl+C in the terminal reaches this process, and with it the job, which is in the same group.
-fn is_in_the_foreground() -> bool {
-    // SAFETY: both calls take plain numbers and may run in a signal handler.
-    (0..3).any(|fd| unsafe { libc::tcgetpgrp(fd) == libc::getpgrp() })
-}
-
-extern "C" fn forward(signal: libc::c_int) {
+extern "C" fn forward(signal: libc::c_int, info: *mut libc::siginfo_t, _context: *mut libc::c_void) {
     let _ = FIRST_STOP.compare_exchange(0, signal, Ordering::SeqCst, Ordering::SeqCst);
-    // Many tools take a second interrupt as an order to stop without cleaning up.
-    if signal == libc::SIGINT && is_in_the_foreground() {
+    // SAFETY: the kernel passes a valid `info` to a handler installed with SA_SIGINFO.
+    if unsafe { os::went_to_the_whole_group(&*info) } {
         return;
     }
     let child = CHILD.load(Ordering::SeqCst);
@@ -206,7 +200,7 @@ fn handle_stop_signals(handler: libc::sighandler_t) {
                 continue;
             }
             action.sa_sigaction = handler;
-            action.sa_flags = libc::SA_RESTART;
+            action.sa_flags = libc::SA_RESTART | libc::SA_SIGINFO;
             libc::sigemptyset(&mut action.sa_mask);
             libc::sigaction(signal, &action, std::ptr::null_mut());
         }
@@ -217,7 +211,7 @@ fn handle_stop_signals(handler: libc::sighandler_t) {
 pub fn forward_stop_signals() {
     FIRST_STOP.store(0, Ordering::SeqCst);
     CHILD.store(0, Ordering::SeqCst);
-    handle_stop_signals(forward as extern "C" fn(libc::c_int) as libc::sighandler_t);
+    handle_stop_signals(forward as *const () as libc::sighandler_t);
 }
 
 /// Names the job that gets the stop signals, and sends it the one that came before it had a name.

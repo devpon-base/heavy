@@ -74,6 +74,7 @@ Resources follow the same idea. A job takes its slot and every resource it needs
 ## Known limits
 
 - **Your processes are yours to stop.** A stop signal to `heavy` goes to the job's own process, as in a shell. What that process leaves running in the background is no longer counted, and its slot is free.
+- **Ctrl+C reaches a job twice on macOS.** The terminal sends it to the job and `heavy` forwards it, because macOS does not say where a signal came from. On Linux it arrives once.
 - **A job that needs two resources keeps its place in both lines.** While one of them is busy, later jobs wait for the other one too.
 - **Do not delete the lock files while jobs run.** A new file is a new lock, and two jobs would then share a slot. To start over, stop all jobs first.
 - **Cooperative.** A program started without `heavy` is not limited. Its load is seen, and it is never stopped.

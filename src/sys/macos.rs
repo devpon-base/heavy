@@ -50,6 +50,12 @@ pub fn process(pid: Pid) -> Option<Process> {
     (written == size).then_some(Process { parent: info[1], group: info[2], is_suspended: info[3] == SSTOP })
 }
 
+/// Never known here: a signal from the terminal looks like one from `kill`. Forwarding one twice is better than
+/// losing one.
+pub fn went_to_the_whole_group(_info: &libc::siginfo_t) -> bool {
+    false
+}
+
 /// Every pid, or none in a sandbox that denies the list.
 pub fn all_pids() -> Vec<Pid> {
     // SAFETY: a null buffer asks for the count, and the second call gets room for twice that many.

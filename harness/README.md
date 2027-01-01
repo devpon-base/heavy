@@ -205,7 +205,9 @@ python3 harness/cost.py --bin ./heavy --runs 3 --waiters 4 --seconds 2
 
 The full run shuffles arm order for each repetition. It times 200 plain
 and 200 nested invocations of `true`, then measures 100 queued processes
-for 60 seconds and times 200 hand-offs. Startup includes process launch
+for 60 seconds and times 200 hand-offs. The queued processes come from four
+directories and wait while the three normal slots are busy and the short slot
+is free, as in daily use. Startup includes process launch
 and exit. The waiter test uses the shared queue's published ticket names
 to exclude startup, admitting at most four new waiters per batch. It sums
 CPU time over the interval and reports the final sum of macOS physical

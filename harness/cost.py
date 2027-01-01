@@ -1,4 +1,4 @@
-"""Measure startup, sleeping waiters and transfer of a single occupied slot."""
+"""Measure startup, waiters behind busy normal slots, and the transfer of a single occupied slot."""
 
 import argparse
 import ctypes
@@ -43,8 +43,11 @@ def queued(children, cmd, cwd, env, count):
     # Wait for published tickets so interpreter startup is outside the sample.
     queue = Path(env["HEAVY_DIR"]) / "queue"
     waiters = []
+    directories = [cwd / f"project{i}" for i in range(4)]
+    for directory in directories:
+        directory.mkdir()
     for i in range(count):
-        waiters.append(children.start(cmd + ["/bin/sh", "-c", "printf x"], cwd, env,
+        waiters.append(children.start(cmd + ["/bin/sh", "-c", "printf x"], directories[i % 4], env,
                                       stdout=subprocess.PIPE))
         if (i + 1) % 4 and i + 1 < count:
             continue
@@ -69,7 +72,11 @@ def totals(children, waiters):
 
 
 def measure(children, cmd, cwd, kind, args):
-    env = environment(cwd / "state", 1)
+    # Waiting is measured as agents meet it: the normal slots are busy and the slot for short jobs is free.
+    normal_slots = 3 if kind == "wait" else 1
+    env = environment(cwd / "state", 4 if kind == "wait" else 1)
+    # A busy machine must not hold a start back while the cost of the start is measured.
+    (cwd / "state" / "config.toml").write_text("extra = 0\n[overload]\nhold_seconds = 0\n")
     if kind in ("startup", "nested"):
         argv = cmd * (2 if kind == "nested" else 1) + ["/usr/bin/true"]
         start = monotonic()
@@ -77,26 +84,30 @@ def measure(children, cmd, cwd, kind, args):
         return (monotonic() - start) * 1000
 
     hold = ["/bin/sh", "-c", "printf x; read release; printf x"]
-    holder = children.start(cmd + hold, cwd, env, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-    marker(holder)
+    holders = [children.start(cmd + hold, cwd, env, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+               for _ in range(normal_slots)]
+    for holder in holders:
+        marker(holder)
     waiters = queued(children, cmd, cwd, env, args.waiters if kind == "wait" else 1)
     if kind == "wait":
         cpu, _ = totals(children, waiters)
         deadline = monotonic() + args.seconds
         while monotonic() < deadline:
             children.pause(deadline - monotonic())
-            if children.finished(holder) or any(children.finished(p) for p in waiters):
+            if any(children.finished(p) for p in holders + waiters):
                 raise RuntimeError("holder or waiter died during measurement")
         end_cpu, memory = totals(children, waiters)
         for p in waiters:
             children.stop(p)
-    holder.stdin.write(b"go\n")
-    holder.stdin.flush()
-    released = marker(holder)
+    for holder in holders:
+        holder.stdin.write(b"go\n")
+        holder.stdin.flush()
+        released = marker(holder)
     if kind == "handoff":
         delay = marker(waiters[0]) - released
         children.wait(waiters[0])
-    children.wait(holder)
+    for holder in holders:
+        children.wait(holder)
     if kind == "wait":
         return end_cpu - cpu, memory / 2**20
     return delay * 1000

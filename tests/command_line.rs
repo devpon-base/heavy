@@ -17,6 +17,22 @@ fn heavy_ends_with_the_exit_code_of_its_job() {
     limiter.sh("exit 7").expect_exit(7);
     limiter.heavy(&["true"]).expect_exit(0);
     limiter.heavy(&["/no/such/program"]).expect_exit(127);
+    limiter.heavy(&["/"]).expect_exit(126);
+}
+
+#[test]
+fn a_signal_the_caller_ignores_stays_ignored_in_the_job() {
+    let limiter = Limiter::new(1);
+    let hang_up_own = r#"trap '' HUP; exec "$@""#;
+    let job = ["sh", "-c", hang_up_own, "sh", HEAVY, "sh", "-c", "kill -HUP $$; exit 7"];
+    limiter.command(&job).expect_exit(7);
+}
+
+#[test]
+fn a_relative_state_directory_is_refused() {
+    let limiter = Limiter::new(1).set("HEAVY_DIR", "state");
+    let job = limiter.heavy(&["true"]).expect_exit(125);
+    assert!(job.stderr().contains("HEAVY_DIR must be an absolute path"), "{}", job.stderr());
 }
 
 #[test]

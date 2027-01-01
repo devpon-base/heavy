@@ -8,6 +8,9 @@ use crate::model::Pid;
 /// `ru_maxrss` is in kilobytes here.
 pub const MAXRSS_UNITS_PER_MB: f64 = 1024.0;
 
+/// From `asm-generic/siginfo.h`: the kernel sent the signal, and no process did.
+const SI_KERNEL: i32 = 0x80;
+
 /// What the kernel says of `pid`, or `None` when it is gone, hidden, or ended and not waited for yet.
 pub fn process(pid: Pid) -> Option<Process> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
@@ -40,6 +43,12 @@ pub fn free_memory_percent() -> Option<f64> {
     };
     let total = kilobytes("MemTotal:")?;
     (total > 0.0).then_some(100.0 * kilobytes("MemAvailable:")? / total)
+}
+
+/// Whether the terminal sent this signal, as for Ctrl+C. The job is in the same group and has it already, and
+/// many tools take a second interrupt as an order to stop without cleaning up.
+pub fn went_to_the_whole_group(info: &libc::siginfo_t) -> bool {
+    info.si_code == SI_KERNEL
 }
 
 pub fn counters() -> Option<Counters> {
