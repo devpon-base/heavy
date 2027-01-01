@@ -193,7 +193,11 @@ extern "C" fn forward(signal: libc::c_int, info: *mut libc::siginfo_t, _context:
     let child = CHILD.load(Ordering::SeqCst);
     if child <= 0 {
         // Nobody to send it to yet. Whoever empties this, here or in `forward_to`, sends it, so it goes out once.
-        PENDING.store(signal, Ordering::SeqCst);
+        if STOP_SIGNALS.contains(&signal) {
+            PENDING.store(signal, Ordering::SeqCst);
+        } else {
+            let _ = PENDING.compare_exchange(0, signal, Ordering::SeqCst, Ordering::SeqCst);
+        }
         send_pending();
         return;
     }
@@ -262,6 +266,17 @@ pub fn stop_forwarding() -> Option<i32> {
     Some(FIRST_STOP.load(Ordering::SeqCst)).filter(|signal| *signal != 0)
 }
 
+/// Whether the job `pid` ended, also while the thread that waits for it has not said so yet.
+pub fn has_ended(pid: Pid) -> bool {
+    // SAFETY: `waitid` fills the zeroed buffer it is given. WNOWAIT leaves the child to the thread that waits.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+        // An error says that the child is gone already.
+        libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, flags) == -1 || info.si_pid() != 0
+    }
+}
+
 /// Ends this process by the signal that ended its job, so a loop in a shell stops as it does without `heavy`.
 /// It returns only for a signal that would leave a core file or that does not end a process.
 pub fn end_by(signal: i32) {
@@ -281,6 +296,8 @@ pub fn first_stop() -> Option<i32> {
 pub struct Exit {
     /// The job's exit code, or 128 plus the signal that ended it.
     pub code: i32,
+    /// Whether a signal ended it. A job can also catch one and exit with the same code.
+    pub by_signal: bool,
     pub cpu_seconds: f64,
     pub peak_rss_mb: f64,
 }
@@ -309,6 +326,7 @@ pub fn wait_for_exit(pid: Pid) -> io::Result<Exit> {
         let seconds = |time: libc::timeval| time.tv_sec as f64 + time.tv_usec as f64 / 1e6;
         Ok(Exit {
             code,
+            by_signal: libc::WIFSIGNALED(status),
             cpu_seconds: seconds(usage.ru_utime) + seconds(usage.ru_stime),
             peak_rss_mb: usage.ru_maxrss as f64 / os::MAXRSS_UNITS_PER_MB,
         })

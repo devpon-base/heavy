@@ -7,7 +7,7 @@ use crate::model::{AncestorResources, Nesting, Pid, Place, ResourceName, SlotInd
 use crate::store::{LockState, Store};
 use crate::sys;
 
-const NAMING_LOOKS: u32 = 10;
+const NAMING_LOOKS: u32 = 20;
 const NAMING_PAUSE: Duration = Duration::from_millis(50);
 
 pub const HELD_ENV: &str = "HEAVY_HELD";
@@ -96,7 +96,7 @@ fn named_in_env(env: &Inherited) -> impl Iterator<Item = (ResourceName, Pid)> + 
     })
 }
 
-/// The resources held by jobs around this one. Only a job that needs a resource pays for this look.
+/// The resources held by jobs around this one.
 fn ancestor_resources(
     store: &Store,
     env: &Inherited,
@@ -105,11 +105,11 @@ fn ancestor_resources(
     tree_hidden: bool,
     ancestors: &[Pid],
 ) -> AncestorResources {
-    let names = store.resource_names(known.into_iter().chain(named_in_env(env).map(|(name, _)| name)));
+    let (names, is_complete) = store.resource_names(known.into_iter().chain(named_in_env(env).map(|(name, _)| name)));
     let mut held: BTreeMap<ResourceName, Pid> = BTreeMap::new();
-    let mut a_holder_is_unnamed = false;
+    let mut a_holder_is_unnamed = !is_complete;
     for name in names {
-        match holder_of(store, &name) {
+        match holder_of(store, &name, if place == Place::Top { 1 } else { NAMING_LOOKS }) {
             Holder::Named(pid) => {
                 held.insert(name, pid);
             }
@@ -117,9 +117,18 @@ fn ancestor_resources(
             Holder::None => {}
         }
     }
-    // The env also names them for a step that lost its parent, as one in a terminal multiplexer.
+    // The env also names them for a step that lost its parent, as one in a terminal multiplexer. It counts only when
+    // it is the env of a job that still runs: the second start of a short job has the pid of the first.
+    let job_around = match place {
+        Place::Top => None,
+        Place::Shares { holder } | Place::Borrows { lender: holder } => Some(holder.pid),
+    };
     let from_env: BTreeMap<ResourceName, Pid> = named_in_env(env).collect();
-    held.retain(|name, pid| from_env.get(name) == Some(pid) || !tree_hidden && ancestors.contains(pid));
+    held.retain(|name, pid| {
+        (place != Place::Top && from_env.get(name) == Some(pid))
+            || (!tree_hidden && ancestors.contains(pid))
+            || job_around == Some(*pid)
+    });
     AncestorResources { held, may_hold_more: a_holder_is_unnamed && place != Place::Top }
 }
 
@@ -130,9 +139,9 @@ enum Holder {
 }
 
 /// Who holds a resource. A holder writes its name just after it takes the lock, so an unnamed one gets a moment.
-fn holder_of(store: &Store, name: &ResourceName) -> Holder {
+fn holder_of(store: &Store, name: &ResourceName, looks: u32) -> Holder {
     let path = store.resource_path(name);
-    for _ in 0..NAMING_LOOKS {
+    for _ in 0..looks {
         match store.lock_state(&path) {
             LockState::Held(Some(text)) if sys::is_alive(text.pid) => return Holder::Named(text.pid),
             LockState::Held(_) => std::thread::sleep(NAMING_PAUSE),
@@ -144,7 +153,8 @@ fn holder_of(store: &Store, name: &ResourceName) -> Holder {
 
 /// The nearest running job this process is part of, and the resources the jobs around it hold.
 ///
-/// `needs` and `configured` name the resources to look at. With no need, the look at resources is skipped.
+/// `needs` and `configured` name the resources to look at. Only a job that needs one, or that
+/// would wait for the slot of the job around it, pays for that look.
 pub fn locate(
     store: &Store,
     env: &Inherited,
@@ -157,11 +167,19 @@ pub fn locate(
         .or_else(|| place_in_tree(store, &ancestors))
         .or_else(|| place_in_lender_env(store, env))
         .unwrap_or(Place::Top);
-    let ancestors_hold = if needs.is_empty() {
+    let ancestors_hold = if needs.is_empty() && !matches!(place, Place::Borrows { .. }) {
         AncestorResources::default()
     } else {
         let known = needs.iter().cloned().chain(configured).collect();
         ancestor_resources(store, env, known, place, tree_hidden, &ancestors)
+    };
+    let place = match place {
+        // A step around this job holds a resource, and the job that borrows the slot can wait for that resource. So
+        // this job runs beside the borrower, as part of the step.
+        Place::Borrows { lender } if ancestors_hold.held.values().any(|pid| *pid != lender.pid) => {
+            Place::Shares { holder: lender }
+        }
+        other => other,
     };
     Nesting { place, tree_hidden, ancestors_hold }
 }

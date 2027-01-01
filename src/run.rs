@@ -264,7 +264,7 @@ impl Job<'_> {
             say(&format!("{limit_text}: starting it again as a normal one"));
         }
         let stopped_by = sys::stop_forwarding();
-        if let Some(signal) = stopped_by.filter(|signal| exit.code == 128 + signal) {
+        if let Some(signal) = stopped_by.filter(|signal| exit.by_signal && exit.code == 128 + signal) {
             sys::end_by(signal);
         }
         match (stopped_by, cut) {
@@ -306,7 +306,7 @@ fn ended(exit: Option<std::io::Result<Exit>>) -> Exit {
         failed => {
             let why = failed.and_then(Result::err).map_or("its watcher ended".to_owned(), |error| error.to_string());
             say(&format!("cannot tell how the job ended: {why}"));
-            Exit { code: 1, cpu_seconds: 0.0, peak_rss_mb: 0.0 }
+            Exit { code: 1, by_signal: false, cpu_seconds: 0.0, peak_rss_mb: 0.0 }
         }
     }
 }
@@ -372,13 +372,16 @@ fn all_processes() -> HashMap<Pid, sys::Process> {
 /// run, as when a sandbox hid or protected what the job started.
 fn stop_tree(child: Pid, exits: &Receiver<std::io::Result<Exit>>) -> (Exit, bool, bool) {
     let (mut tree, mut stopped_all) = Tree::of(child);
-    if let Ok(exit) = exits.try_recv() {
-        return (ended(Some(exit)), false, true);
+    if sys::has_ended(child) {
+        return (ended(exits.recv().ok()), false, true);
     }
     let mut exit = None;
     for signal in [sys::SIGTERM, sys::SIGKILL] {
-        // The job's own pid is free for reuse once it was waited for.
-        for pid in tree.known.iter().filter(|pid| exit.is_none() || **pid != child) {
+        // The job's own pid is free for reuse once it was waited for. Until then it is known even where a sandbox hides
+        // the processes.
+        tree.known.remove(&child);
+        tree.known.extend(exit.is_none().then_some(child));
+        for pid in &tree.known {
             if sys::send_signal(*pid, signal).is_err_and(|error| error.kind() == ErrorKind::PermissionDenied) {
                 stopped_all = false;
             }

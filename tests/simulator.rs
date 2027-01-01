@@ -150,7 +150,11 @@ impl World {
         let line = |name: &ResourceName| {
             (
                 name.clone(),
-                ResourceView { held: self.resources[name].is_some(), queue: self.tickets(&self.lines[name]) },
+                ResourceView {
+                    held: self.resources[name].is_some(),
+                    denied: false,
+                    queue: self.tickets(&self.lines[name]),
+                },
             )
         };
         View {

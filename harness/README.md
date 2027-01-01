@@ -21,10 +21,10 @@ are still available to signal. Save the history to replay the exact checks
 without starting processes. Histories and benchmark JSON can contain local
 executable paths. Review them before sharing.
 
-The driver varies the lane, working directory and nesting up to three levels.
+The driver varies the lane, working directory and nesting up to four levels.
 Some children keep the holder environment. Others clear the holder, lender
-and resource variables while keeping the queue location. There is at most
-one child per level. A second clear under a borrower can hide its slot, so
+and resource variables while keeping the queue location. A job starts up
+to two children at once. A second clear under a borrower can hide its slot, so
 the workload avoids that case. The driver suspends and resumes waiters and
 kills whole groups, including active holders. It allows 30 seconds to drain
 after the last start.

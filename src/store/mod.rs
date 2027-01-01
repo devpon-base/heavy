@@ -160,10 +160,13 @@ impl Store {
         }
     }
 
-    /// The resources that have a lock file or a queue here, and `known`. Where the directory cannot be listed, `known` alone.
-    pub fn resource_names(&self, known: impl Iterator<Item = ResourceName>) -> BTreeSet<ResourceName> {
+    /// The resources that have a lock file or a queue here, and `known`. The flag is false where the directory cannot be
+    /// listed, so others can exist.
+    pub fn resource_names(&self, known: impl Iterator<Item = ResourceName>) -> (BTreeSet<ResourceName>, bool) {
         let mut names: BTreeSet<ResourceName> = known.collect();
-        for entry in fs::read_dir(&self.directory).into_iter().flatten().flatten() {
+        let entries = fs::read_dir(&self.directory);
+        let is_complete = entries.is_ok();
+        for entry in entries.into_iter().flatten().flatten() {
             let name = entry.file_name();
             names.extend(
                 name.to_str()
@@ -171,7 +174,7 @@ impl Store {
                     .and_then(|name| ResourceName::parse(name).ok()),
             );
         }
-        names
+        (names, is_complete)
     }
 }
 

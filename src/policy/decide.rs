@@ -431,6 +431,7 @@ mod tests {
         let (mine, other) = (ticket(30.0, None, 1), ticket(40.0, None, 2));
         let mut view = view(vec![SlotState::Free, busy(), busy(), busy(), busy()]);
         let line = |tickets: &[&TicketView], held: bool| ResourceView {
+            denied: false,
             held,
             queue: QueueView::Listed(tickets.iter().map(|ticket| (*ticket).clone()).collect()),
         };
@@ -464,8 +465,10 @@ mod tests {
     fn a_nested_job_that_shares_a_slot_waits_for_its_resource_only() {
         let mine = ticket(30.0, None, 1);
         let mut view = view(vec![busy(), busy(), busy(), busy(), busy()]);
-        view.resources
-            .insert(resource("unity"), ResourceView { held: false, queue: QueueView::Listed(vec![mine.clone()]) });
+        view.resources.insert(
+            resource("unity"),
+            ResourceView { held: false, denied: false, queue: QueueView::Listed(vec![mine.clone()]) },
+        );
         let mut me = Waiter { slot: SlotNeed::Shared, ..resource_waiter(&mine, None) };
         assert_eq!(
             look(&view, &mut me, &policy(4)),

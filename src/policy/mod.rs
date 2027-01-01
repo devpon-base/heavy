@@ -81,6 +81,8 @@ pub struct TicketView {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ResourceView {
     pub held: bool,
+    /// Whether its lock cannot be read. It counts as held too.
+    pub denied: bool,
     pub queue: QueueView,
 }
 

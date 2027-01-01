@@ -23,7 +23,7 @@ def event(kind, job, **fields):
 
 
 def command(plan, job, path):
-    spec = plan[0]
+    spec = plan
     cmd = spec["bin"] + (["--short"] if spec["short"] else [])
     for name in spec["resources"]:
         if name != "unity":
@@ -42,15 +42,18 @@ def witness(job, path, plan):
             f.write(line.encode())
 
     record("start", job, held=os.getenv("HEAVY_HELD"), res=os.getenv("HEAVY_RESOURCES"))
-    if len(plan) > 1:
-        child = job + ".1"
+    steps = []
+    for number, step in enumerate(plan["steps"], 1):
+        child = f"{job}.{number}"
         env = os.environ.copy()
-        if plan[1]["clear"]:
+        if step["clear"]:
             for key in ("HEAVY_HELD", "HEAVY_LENDER", "HEAVY_RESOURCES"):
                 env.pop(key, None)
-        record("ask", child, **plan[1])
-        subprocess.run(command(plan[1:], child, path), env=env, check=True)
-    sleep(plan[0]["duration"])
+        record("ask", child, **{key: value for key, value in step.items() if key != "steps"})
+        steps.append(subprocess.Popen(command(step, child, path), env=env))
+    if any([step.wait() for step in steps]):
+        raise SystemExit("a nested job failed")
+    sleep(plan["duration"])
     record("end", job)
 
 
@@ -148,6 +151,20 @@ def check(events, slots=SLOTS):
     return dict(counts)
 
 
+def nested_plan(rng, bins, names, around, cleared, depth=1):
+    """One step of a job. Steps of one job run at the same time. `around` is the last resource name held around it."""
+    # A nested job may wait for names that sort after those around it. Any other can be refused.
+    later = [name for name in names if name > around]
+    resources = sorted(rng.sample(later, min(len(later), rng.choice([0, 0, 1, 1, 2]))))
+    # A second clear under a borrower can exec with no observable holder.
+    clear = not cleared and rng.choice([True, False])
+    around = max([around, *resources])
+    steps = [nested_plan(rng, bins, names, around, cleared or clear, depth + 1)
+             for _ in range(rng.choice([0, 0, 1, 2]) if depth < 3 else 0)]
+    return dict(bin=rng.choice(bins), short=rng.choice([True, False]), resources=resources,
+                clear=clear, duration=rng.uniform(.08, .38), steps=steps)
+
+
 def supports_resources(children, cmd, cwd, env):
     p = children.start(cmd + ["--resource", "probe", "/usr/bin/true"], cwd, env)
     try:
@@ -207,31 +224,25 @@ def run(args, root, children):
                     else:
                         children.stop(live.pop(key))
                         events.append(event("kill", key, target=fault))
-            plan = []
-            for depth in range(rng.choice([1, 1, 1, 2, 3])):
-                i = rng.randrange(len(bins))
-                short = rng.choice([True, False])
-                resources = []
-                if not depth:
-                    options = [[], []]
-                    if capable[i] or not short:
-                        options.append(["unity"])
-                    if capable[i]:
-                        options += [["disk"], ["disk", "port"], ["port", "disk"]]
-                    resources = rng.choice(options)
-                elif all(capable) and not any(spec["resources"] for spec in plan[1:]):
-                    # A nested job may wait for a name that sorts after those around it. Any other can be refused,
-                    # and so can all of them while an older version holds a resource without its name.
-                    last = max(plan[0]["resources"], default="")
-                    resources = rng.choice([[], [name for name in ("disk", "port", "unity") if name > last][:1]])
-                # A second clear under a borrower can exec with no observable holder.
-                clear = rng.choice([True, False]) and not (depth == 2 and plan[1]["clear"])
-                plan.append(dict(bin=bins[i], short=short, resources=resources,
-                                 clear=clear, duration=rng.uniform(.08, .38)))
+            i = rng.randrange(len(bins))
+            short = rng.choice([True, False])
+            options = [[], []]
+            if capable[i] or not short:
+                options.append(["unity"])
+            if capable[i]:
+                options += [["disk"], ["disk", "port"], ["port", "disk"]]
+            resources = rng.choice(options)
+            # While an older version holds a resource without its name, nested requests can be refused.
+            names = ["disk", "port", "unity"] if all(capable) else []
+            steps = [nested_plan(rng, bins, names, max(resources, default=""), False)
+                     for _ in range(rng.choice([0, 0, 1, 2]))]
+            plan = dict(bin=bins[i], short=short, resources=resources, clear=False,
+                        duration=rng.uniform(.08, .38), steps=steps)
             cwd = rng.choice(dirs)
             if len(live) < 10:
                 job = str(tick)
-                events.append(event("ask", job, directory=cwd.name, **plan[0]))
+                asked = {key: value for key, value in plan.items() if key != "steps"}
+                events.append(event("ask", job, directory=cwd.name, **asked))
                 live[job] = children.start(command(plan, job, root / f"{job}.jsonl"), cwd, env)
         tick += 1
     for path in root.glob("*.jsonl"):

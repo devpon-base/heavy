@@ -111,6 +111,8 @@ heavy --resource simulator-boot xcrun simctl bootstatus "$device" -b
 xcodebuild test ...
 ```
 
+Name a resource at the same level in every job that uses it. A step inside a job does not wait in line, so it goes before a job that names the same resource on the outermost `heavy`.
+
 ## Checks that may start twice
 
 The short lane stops a job that runs too long and starts it again. `heavy` sends a job there without `--short` only when its last run passed in half the limit and the command matches a restartable pattern. Common Go, Rust, TypeScript, Python and Swift checks are built in. Add your own:

@@ -23,8 +23,13 @@ pub const SCRIPT_BYTES: usize = 256 << 10;
 const DIRECTIVE: &[u8] = b"heavy: resource=";
 /// Options of the built-in wrappers whose next word is their value, not the program.
 const OPTIONS_WITH_A_VALUE: [&str; 6] = ["-u", "-C", "-P", "-n", "-k", "-s"];
-/// Options of `env` whose value is a command line of its own, which is not taken apart here.
-const OPTIONS_WITH_A_COMMAND: [&str; 2] = ["-S", "--split-string"];
+
+/// Whether this is the option of `env` whose value is a command line of its own, which is not taken apart here. Short
+/// options can be joined, as in `-iS`.
+fn holds_a_command(option: &str) -> bool {
+    option.starts_with("--split-string")
+        || (option.starts_with('-') && !option.starts_with("--") && option.contains('S'))
+}
 
 fn is_assignment(word: &str) -> bool {
     let Some((name, _)) = word.split_once('=') else {
@@ -65,7 +70,7 @@ pub fn program_index(words: &[String], wrappers: &[String]) -> usize {
         }
         at += 1;
         while let Some(word) = words.get(at) {
-            if OPTIONS_WITH_A_COMMAND.iter().any(|option| word.starts_with(option)) {
+            if holds_a_command(word) {
                 return last_command;
             }
             if OPTIONS_WITH_A_VALUE.contains(&word.as_str()) {
@@ -487,6 +492,7 @@ mod tests {
             "make test",
             "pytest-deploy",
             "env -S ./deploy go test",
+            "env -iS./deploy go test",
             "env --split-string=./deploy go test",
             "go test-and-publish",
             "env REQUIRE_INTEGRATION=1 go test ./db",

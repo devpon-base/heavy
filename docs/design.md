@@ -67,7 +67,7 @@ The swap rule uses the rate, not the amount. Swap in use stays high for hours af
 
 A script that runs under `heavy` may call `heavy` again. If the inner call waited for a slot of its own, the outer job would hold one slot while waiting for a second, and enough such jobs would block each other forever. So a nested job shares the slot of the job around it.
 
-Some programs clear the environment of what they start. `heavy` then finds the outer job through the process tree, and the nested jobs borrow its slot one at a time.
+Some programs clear the environment of what they start. `heavy` then finds the outer job through the process tree, and the nested jobs borrow its slot one at a time. A job inside a step that holds a resource does not wait for that, because the borrower may be waiting for the resource.
 
 Resources follow the same idea. A job takes its slot and every resource it needs in one attempt or takes none, so no job waits while it holds a lock that another needs. A nested job that needs a resource held by a job around it uses it. When it needs a second one, it waits only if the name sorts after all names already held, which rules out a circle. It also stands in no line. It takes the resource as soon as it is free, because a job ahead of it in the line may be waiting for the very slot it runs in.
 
@@ -76,12 +76,13 @@ Resources follow the same idea. A job takes its slot and every resource it needs
 - **Your processes are yours to stop.** INT, TERM, HUP, QUIT, USR1 and USR2 sent to `heavy` go to the job's own process, as in a shell. What that process leaves running in the background is no longer counted, and its slot is free.
 - **A job can hide from its own stop.** A short job over its limit is stopped with everything it started. A process that the job starts while it is being stopped, in a process group of its own, can escape that and run beside the second start.
 - **A signal to the whole process group reaches the job twice.** The job gets its own and the one that `heavy` forwards. Linux says when a signal came from the terminal, so Ctrl+C arrives once there. macOS does not.
+- **Nested jobs pass the line of a resource.** A job that names a resource on the outermost `heavy` gets it only when the resource and a slot are free at the same moment. While nested jobs keep asking for the same resource, it can wait for as long as they do. Name a resource at the same level in every job that uses it.
 - **The line of a resource goes by arrival.** A job that is first in it and still waits for a slot, or for a second resource, keeps later jobs out, also short ones that could start.
 - **The log grows.** `heavy` never cuts `log.jsonl`. You can delete or rotate it at any time. Fairness and the short lane then start to learn again.
 - **Do not delete the lock files while jobs run.** A new file is a new lock, and two jobs would then share a slot. To start over, stop all jobs first.
 - **Cooperative.** A program started without `heavy` is not limited. Its load is seen, and it is never stopped.
 - **Light work can be slower.** When all jobs together fit on the machine, no limiter at all finishes sooner. See [benchmarks.md](benchmarks.md).
-- **Killing only the wrapper.** If someone sends `kill -9` to `heavy` alone, its slot frees while its job still runs. Kill the process group instead. Other signals are forwarded to the job.
+- **Killing only the wrapper.** If someone sends `kill -9` to `heavy` alone, its slot frees while its job still runs. Kill the process group instead. The signals named above go to the job. Any other one that ends a process, such as ALRM, has the same effect as `kill -9`.
 - **The machine is the unit.** Jobs do not declare CPU or memory needs. `heavy` reads the total and does not predict the peak of a single job.
 - **Fairness goes by the name of the working directory.** Two worktrees with different names are two directories, and two projects that both run from a folder called `web` count as one.
 - **Free memory on macOS is an estimate.** It is the percentage that `memory_pressure` prints, which counts pages in use that the system could reclaim. The swap rate covers what it misses, from the second extra slot on.

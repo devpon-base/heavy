@@ -366,11 +366,11 @@ fn parse_file(text: &str) -> (FileValues, Vec<String>) {
             let problems_before = reader.problems.len();
             let matches = reader.strings("match").unwrap_or_default();
             reader.finish();
-            if problems.len() > problems_before {
-                continue;
-            }
             if matches.iter().any(String::is_empty) {
                 problems.push(format!("{path}match holds an empty string, which would match every command"));
+            }
+            if problems.len() > problems_before {
+                continue;
             }
             values.resources.insert(name, matches.iter().map(|text| text.to_ascii_lowercase()).collect());
         }

@@ -8,7 +8,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::config::Policy;
 use crate::message::say;
 use crate::model::{DirKey, JobId, Lane, QueueId, ResourceName, SlotIndex, SlotNeed, TicketName};
-use crate::policy::{Decision, Machine, Pace, QueueView, SlotState, TicketStep, Turn, View, Waiter, decide, gate};
+use crate::policy::{
+    Decision, Machine, Pace, QueueView, ResourceView, SlotState, TicketStep, Turn, View, Waiter, decide, gate,
+};
 use crate::store::{LockState, Observer, Store, Ticket, clear_holder, write_extra_start};
 use crate::sys;
 
@@ -18,7 +20,7 @@ const SLOW_LOOK: Duration = Duration::from_secs(1);
 const STALLED_LOAN: Duration = Duration::from_secs(600);
 
 /// How long an error may last that is not a sandbox's answer, such as a full file table.
-const PASSING_TROUBLE: Duration = Duration::from_secs(10);
+const PASSING_TROUBLE: Duration = Duration::from_secs(30);
 
 /// A slot of this job's own, or the loan of the slot of the job around it.
 pub struct Grant {
@@ -124,12 +126,18 @@ pub fn acquire(store: &Store, policy: &Policy, want: &Want) -> io::Result<Acquir
     loop {
         trouble.start_look();
         let view = observer.view(&me);
-        if view.resources.values().any(|resource| resource.queue == QueueView::Denied) {
-            trouble.note(io::Error::new(ErrorKind::PermissionDenied, "the line of a resource cannot be read"))?;
+        let cannot_be_read = |resource: &ResourceView| {
+            resource.denied || (want.slot == SlotNeed::Own && resource.queue == QueueView::Denied)
+        };
+        if view.resources.values().any(cannot_be_read) {
+            trouble.note(io::Error::new(ErrorKind::PermissionDenied, "the files of a resource cannot be read"))?;
         }
         let can_never_start = |slot: &SlotIndex| view.slots[usize::from(slot.0)] == SlotState::Denied;
-        if want.slot == SlotNeed::Own && policy.layout.of(me.lane).iter().all(can_never_start) {
-            trouble.note(io::Error::new(ErrorKind::PermissionDenied, "no slot of this lane can be locked"))?;
+        // A short job may use the normal slots too.
+        let mut usable = policy.layout.of(Lane::Normal);
+        usable.extend((me.lane == Lane::Short).then(|| policy.layout.short()));
+        if want.slot == SlotNeed::Own && usable.iter().all(can_never_start) {
+            trouble.note(io::Error::new(ErrorKind::PermissionDenied, "no slot that this job may use can be locked"))?;
         }
         let is_held = want.slot != SlotNeed::Shared && gate::observe(&mut me.seen, &view, me.lane, policy);
         if is_held {

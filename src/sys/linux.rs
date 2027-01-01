@@ -13,7 +13,8 @@ const SI_KERNEL: i32 = 0x80;
 
 /// What the kernel says of `pid`, or `None` when it is gone, hidden, or ended and not waited for yet.
 pub fn process(pid: Pid) -> Option<Process> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The kernel cuts the command name at 15 bytes, which can split a character.
+    let stat = String::from_utf8_lossy(&fs::read(format!("/proc/{pid}/stat")).ok()?).into_owned();
     // The command name sits in parentheses and can hold spaces and parentheses itself.
     let mut fields = stat.get(stat.rfind(')')? + 2..)?.split(' ');
     let state = fields.next()?;

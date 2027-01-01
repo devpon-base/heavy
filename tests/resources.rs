@@ -155,6 +155,24 @@ fn a_step_that_lost_its_parent_runs_with_the_resource_of_its_job() {
     limiter.touch("end");
 }
 
+/// The borrower waits for the resource of the step, so the step must not wait for the borrower.
+#[test]
+fn a_job_in_a_step_with_a_resource_does_not_wait_for_the_borrowed_slot() {
+    let limiter = Limiter::new(1);
+    let cleared = "env -u HEAVY_HELD -u HEAVY_LENDER -u HEAVY_RESOURCES heavy";
+    limiter.tool("step", &format!("#!/bin/sh\n{}\nwait-for go\n{cleared} sh -c '{}'\n", says("step"), says("inner")));
+    limiter
+        .tool("borrower", &format!("#!/bin/sh\n{}\nheavy --resource r sh -c '{}'\n", says("borrower"), says("last")));
+    let script = format!("heavy --resource r step & wait-for second; {cleared} borrower & wait");
+    let outer = limiter.sh(&script).start();
+    limiter.wait_for_trace(&["step"]);
+    limiter.touch("second");
+    limiter.wait_for_trace(&["step", "borrower"]);
+    limiter.touch("go");
+    outer.expect_exit(0);
+    assert_eq!(limiter.trace(), ["step", "borrower", "inner", "last"]);
+}
+
 /// A holder of an older version writes no name, so it could be the job around this one.
 #[test]
 fn a_nested_job_is_refused_a_resource_whose_holder_has_no_name() {

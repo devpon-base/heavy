@@ -207,9 +207,9 @@ impl<'a> Observer<'a> {
         names
             .iter()
             .map(|name| {
-                let held = self.store.lock_state(&self.store.resource_path(name)) != LockState::Free;
+                let lock = self.store.lock_state(&self.store.resource_path(name));
                 let queue = self.store.queue_view(&QueueId::Resource(name.clone()), depth, false);
-                (name.clone(), ResourceView { held, queue })
+                (name.clone(), ResourceView { held: lock != LockState::Free, denied: lock == LockState::Denied, queue })
             })
             .collect()
     }

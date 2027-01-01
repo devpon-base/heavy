@@ -22,7 +22,7 @@ pub fn status(store: &Store, config: &Config) -> String {
         };
         let _ = writeln!(out, "slot {slot}: {state}");
     }
-    let resources = store.resource_names(config.resources.keys().cloned());
+    let (resources, _) = store.resource_names(config.resources.keys().cloned());
     let view = Observer::new(store, &config.policy, false).whole_view(&resources);
     for lane in Lane::BOTH.into_iter().filter(|lane| layout.queue_of(*lane) == *lane) {
         let tickets = view.lanes[lane as usize].tickets();
