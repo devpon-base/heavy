@@ -89,7 +89,7 @@ pub struct Policy {
     pub ramp: Ramp,
     /// New starts are held while the load is at or over `max_load` or free memory is under `min_free_percent`.
     pub overload: Thresholds,
-    /// How long a free slot stays closed on an overloaded machine. Zero turns the hold off.
+    /// How long a free slot stays closed on an overloaded machine. Zero, the default, turns the hold off.
     pub hold_seconds: f64,
     /// The hold applies only while at least this many slots are busy.
     pub hold_floor: u16,
@@ -290,7 +290,7 @@ pub fn load(file: Option<&str>, env: impl Fn(&str) -> Option<String>, cores: u32
                 max_load: values.overload_load_per_core.unwrap_or(4.0) * cores,
                 min_free_percent: values.overload_min_free_percent.unwrap_or(10.0),
             },
-            hold_seconds: values.hold_seconds.unwrap_or(30.0),
+            hold_seconds: values.hold_seconds.unwrap_or(0.0),
             hold_floor: values.hold_floor.unwrap_or(2),
         },
         short_seconds: env_short_seconds.or(values.short_seconds).unwrap_or(120.0),
@@ -622,7 +622,7 @@ mod tests {
         assert_eq!(policy.settle_seconds, 2.0);
         assert_eq!(policy.ramp, Ramp { seconds: 10.0, idle_share: 1.0 / 18.0, free_percent: 2.0 });
         assert_eq!(policy.overload, Thresholds { max_load: 72.0, min_free_percent: 10.0 });
-        assert_eq!((policy.hold_seconds, policy.hold_floor, loaded.config.short_seconds), (30.0, 2, 120.0));
+        assert_eq!((policy.hold_seconds, policy.hold_floor, loaded.config.short_seconds), (0.0, 2, 120.0));
         assert_eq!(loaded.config.resources.len(), 1);
         assert!(loaded.problems.is_empty() && loaded.file_is_valid);
     }

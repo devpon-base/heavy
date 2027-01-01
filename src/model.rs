@@ -274,11 +274,40 @@ pub enum Place {
     },
 }
 
+/// The `heavy` that holds a resource. The start tells the second start of a short job, with the same pid, from the first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeldBy {
+    pub pid: Pid,
+    pub start: Option<StartId>,
+}
+
+impl HeldBy {
+    /// ```
+    /// use heavy::model::{HeldBy, StartId};
+    /// let held = HeldBy { pid: 7, start: Some(StartId(9)) };
+    /// assert_eq!(HeldBy::parse(&held.to_string()), Some(held));
+    /// assert_eq!(HeldBy::parse("7"), Some(HeldBy { pid: 7, start: None }));
+    /// ```
+    pub fn parse(text: &str) -> Option<Self> {
+        let (pid, start) = match text.split_once(':') {
+            Some((pid, start)) => (pid, Some(StartId(start.parse().ok()?))),
+            None => (text, None),
+        };
+        Some(Self { pid: pid.parse().ok()?, start })
+    }
+}
+
+impl fmt::Display for HeldBy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.pid)?;
+        self.start.map_or(Ok(()), |start| write!(f, ":{}", start.0))
+    }
+}
+
 /// The resources that the jobs around this one hold.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AncestorResources {
-    /// Each with the pid of the `heavy` that holds it.
-    pub held: BTreeMap<ResourceName, Pid>,
+    pub held: BTreeMap<ResourceName, HeldBy>,
     /// Whether a job around this one may hold another: a holder of an older version writes no name.
     pub may_hold_more: bool,
 }
@@ -351,7 +380,10 @@ mod tests {
     }
 
     fn held(list: &[&str]) -> AncestorResources {
-        AncestorResources { held: names(list).into_iter().map(|name| (name, 77)).collect(), may_hold_more: false }
+        AncestorResources {
+            held: names(list).into_iter().map(|name| (name, HeldBy { pid: 77, start: None })).collect(),
+            may_hold_more: false,
+        }
     }
 
     fn job(slot: u16) -> JobId {

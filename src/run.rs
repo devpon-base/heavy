@@ -54,7 +54,7 @@ pub fn run(context: &Context, request: &Request) -> i32 {
     let mut first = true;
     loop {
         let (slot, wait_for, may_wait) = match Plan::of(&request.needs, &nesting) {
-            Plan::Exec => return exec(request),
+            Plan::Exec => return exec(context.store, request, nesting.place),
             Plan::Supervise { slot, wait_for, may_wait } => (slot, wait_for, may_wait),
         };
         if first
@@ -88,9 +88,19 @@ pub fn run(context: &Context, request: &Request) -> i32 {
 }
 
 /// Replaces this process with the command: it runs in the slot of the job around it.
-fn exec(request: &Request) -> i32 {
-    let error = Command::new(&request.argv[0]).args(&request.argv[1..]).exec();
+fn exec(store: &Store, request: &Request, place: Place) -> i32 {
+    let mut command = Command::new(&request.argv[0]);
+    name_shared_slot(&mut command, store, place);
+    let error = command.args(&request.argv[1..]).exec();
     cannot_start(request, &error)
+}
+
+/// Tells a job in the slot of another which job that is. Its caller may have cleared the env.
+fn name_shared_slot(command: &mut Command, store: &Store, place: Place) {
+    let Place::Shares { holder } = place else { return };
+    if let Some((held, lender)) = place::shared_slot_env(store, holder) {
+        command.env(HELD_ENV, held).env(LENDER_ENV, lender);
+    }
 }
 
 /// Says why the command did not start, and gives the exit code a shell would.
@@ -177,9 +187,14 @@ impl Job<'_> {
                 None => (me, this_job.to_string()),
             };
             command.env(HELD_ENV, format!("{} {holder_pid}", grant.slot)).env(LENDER_ENV, lender);
+        } else {
+            name_shared_slot(&mut command, store, self.nesting.place);
         }
         if !self.wait_for.is_empty() {
-            command.env(RESOURCES_ENV, place::resources_env(&self.nesting.ancestors_hold, self.wait_for));
+            command.env(
+                RESOURCES_ENV,
+                place::resources_env(&self.nesting.ancestors_hold, self.wait_for, StartId(start_ns)),
+            );
         }
         sys::forward_stop_signals();
         // The locks are close-on-exec, so a server the job leaves running cannot hold the slot after the job ends.

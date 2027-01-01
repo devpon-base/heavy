@@ -41,12 +41,12 @@ seconds = 10
 cores = 1
 memory_percent = 2
 
-# While the machine is overloaded, a free slot stays closed for up to `hold_seconds`.
-# The hold applies only while at least `floor` slots are busy. Zero seconds turns it off.
+# While the machine is overloaded, a free slot can stay closed for up to `hold_seconds`.
+# The hold applies only while at least `floor` slots are busy. Zero, the default, turns it off.
 [overload]
 load_per_core = 4.0
 min_free_percent = 10
-hold_seconds = 30
+hold_seconds = 0
 floor = 2
 
 # One entry per extra slot. An extra job starts only when the machine meets the limits

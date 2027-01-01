@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Duration;
 
-use crate::model::{AncestorResources, Nesting, Pid, Place, ResourceName, SlotIndex};
+use crate::model::{AncestorResources, HeldBy, JobId, Nesting, Pid, Place, ResourceName, SlotIndex, StartId};
 use crate::store::{LockState, Store};
 use crate::sys;
 
@@ -89,10 +89,10 @@ fn place_in_lender_env(store: &Store, env: &Inherited) -> Option<Place> {
     Some(if is_inside_borrower { Place::Shares { holder } } else { Place::Borrows { lender: holder } })
 }
 
-fn named_in_env(env: &Inherited) -> impl Iterator<Item = (ResourceName, Pid)> + '_ {
+fn named_in_env(env: &Inherited) -> impl Iterator<Item = (ResourceName, HeldBy)> + '_ {
     env.resources.split(' ').filter_map(|entry| {
-        let (name, pid) = entry.split_once(':')?;
-        Some((ResourceName::parse(name).ok()?, pid.parse().ok()?))
+        let (name, holder) = entry.split_once(':')?;
+        Some((ResourceName::parse(name).ok()?, HeldBy::parse(holder)?))
     })
 }
 
@@ -106,35 +106,34 @@ fn ancestor_resources(
     ancestors: &[Pid],
 ) -> AncestorResources {
     let (names, is_complete) = store.resource_names(known.into_iter().chain(named_in_env(env).map(|(name, _)| name)));
-    let mut held: BTreeMap<ResourceName, Pid> = BTreeMap::new();
+    let mut held: BTreeMap<ResourceName, HeldBy> = BTreeMap::new();
     let mut a_holder_is_unnamed = !is_complete;
     for name in names {
         match holder_of(store, &name, if place == Place::Top { 1 } else { NAMING_LOOKS }) {
-            Holder::Named(pid) => {
-                held.insert(name, pid);
+            Holder::Named(holder) => {
+                held.insert(name, holder);
             }
             Holder::Unnamed => a_holder_is_unnamed = true,
             Holder::None => {}
         }
     }
-    // The env also names them for a step that lost its parent, as one in a terminal multiplexer. It counts only when
-    // it is the env of a job that still runs: the second start of a short job has the pid of the first.
     let job_around = match place {
         Place::Top => None,
         Place::Shares { holder } | Place::Borrows { lender: holder } => Some(holder.pid),
     };
-    let from_env: BTreeMap<ResourceName, Pid> = named_in_env(env).collect();
-    held.retain(|name, pid| {
-        (place != Place::Top && from_env.get(name) == Some(pid))
-            || (!tree_hidden && ancestors.contains(pid))
-            || job_around == Some(*pid)
+    // The env also names them for a step that lost its parent, as one in a terminal multiplexer.
+    let from_env: BTreeMap<ResourceName, HeldBy> = named_in_env(env).collect();
+    held.retain(|name, holder| {
+        from_env.get(name) == Some(holder)
+            || (!tree_hidden && ancestors.contains(&holder.pid))
+            || job_around == Some(holder.pid)
     });
     AncestorResources { held, may_hold_more: a_holder_is_unnamed && place != Place::Top }
 }
 
 enum Holder {
     None,
-    Named(Pid),
+    Named(HeldBy),
     Unnamed,
 }
 
@@ -143,7 +142,9 @@ fn holder_of(store: &Store, name: &ResourceName, looks: u32) -> Holder {
     let path = store.resource_path(name);
     for _ in 0..looks {
         match store.lock_state(&path) {
-            LockState::Held(Some(text)) if sys::is_alive(text.pid) => return Holder::Named(text.pid),
+            LockState::Held(Some(text)) if sys::is_alive(text.pid) => {
+                return Holder::Named(HeldBy { pid: text.pid, start: text.start });
+            }
             LockState::Held(_) => std::thread::sleep(NAMING_PAUSE),
             LockState::Free | LockState::Denied => return Holder::None,
         }
@@ -176,7 +177,7 @@ pub fn locate(
     let place = match place {
         // A step around this job holds a resource, and the job that borrows the slot can wait for that resource. So
         // this job runs beside the borrower, as part of the step.
-        Place::Borrows { lender } if ancestors_hold.held.values().any(|pid| *pid != lender.pid) => {
+        Place::Borrows { lender } if ancestors_hold.held.values().any(|holder| holder.pid != lender.pid) => {
             Place::Shares { holder: lender }
         }
         other => other,
@@ -184,9 +185,17 @@ pub fn locate(
     Nesting { place, tree_hidden, ancestors_hold }
 }
 
-/// The value of `HEAVY_RESOURCES` for a job that runs while this process holds `mine`.
-pub fn resources_env(ancestors_hold: &AncestorResources, mine: &BTreeSet<ResourceName>) -> String {
-    let inherited = ancestors_hold.held.iter().map(|(name, pid)| format!("{name}:{pid}"));
-    let own = mine.iter().map(|name| format!("{name}:{}", sys::own_pid()));
-    inherited.chain(own).collect::<Vec<_>>().join(" ")
+/// The value of `HEAVY_RESOURCES` for a job that runs while this process holds `mine` since `start`.
+pub fn resources_env(ancestors_hold: &AncestorResources, mine: &BTreeSet<ResourceName>, start: StartId) -> String {
+    let own = HeldBy { pid: sys::own_pid(), start: Some(start) };
+    let inherited = ancestors_hold.held.iter().map(|(name, holder)| format!("{name}:{holder}"));
+    inherited.chain(mine.iter().map(|name| format!("{name}:{own}"))).collect::<Vec<_>>().join(" ")
+}
+
+/// The values of `HEAVY_HELD` and `HEAVY_LENDER` for a job that runs in the slot of `holder`, whose own env may be gone.
+pub fn shared_slot_env(store: &Store, holder: JobId) -> Option<(String, String)> {
+    let slot = holder.slot;
+    let lender = store.job_at(slot, &store.slot_path(slot))?;
+    let inside = if lender.pid == holder.pid { lender.to_string() } else { format!("{lender} {}", holder.pid) };
+    Some((format!("{slot} {}", lender.pid), inside))
 }

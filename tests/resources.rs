@@ -160,7 +160,8 @@ fn a_step_that_lost_its_parent_runs_with_the_resource_of_its_job() {
 fn a_job_in_a_step_with_a_resource_does_not_wait_for_the_borrowed_slot() {
     let limiter = Limiter::new(1);
     let cleared = "env -u HEAVY_HELD -u HEAVY_LENDER -u HEAVY_RESOURCES heavy";
-    limiter.tool("step", &format!("#!/bin/sh\n{}\nwait-for go\n{cleared} sh -c '{}'\n", says("step"), says("inner")));
+    let inner = format!("test -n \"$HEAVY_HELD\" && {}", says("inner"));
+    limiter.tool("step", &format!("#!/bin/sh\n{}\nwait-for go\n{cleared} sh -c '{inner}'\n", says("step")));
     limiter
         .tool("borrower", &format!("#!/bin/sh\n{}\nheavy --resource r sh -c '{}'\n", says("borrower"), says("last")));
     let script = format!("heavy --resource r step & wait-for second; {cleared} borrower & wait");
@@ -171,6 +172,24 @@ fn a_job_in_a_step_with_a_resource_does_not_wait_for_the_borrowed_slot() {
     limiter.touch("go");
     outer.expect_exit(0);
     assert_eq!(limiter.trace(), ["step", "borrower", "inner", "last"]);
+}
+
+/// A short job that starts again has the same pid, and a process of its first start can still carry the env of that one.
+#[test]
+fn a_saved_env_gives_no_share_in_a_resource_that_was_taken_again() {
+    let limiter = Limiter::new(4);
+    // Not this process: a holder that runs around a job shares with it, whatever the env says.
+    let other_job = limiter.sh("sleep 100").start();
+    let pid = other_job.pid();
+    let holder = limiter.lock_file("r.lock", &format!("pid {pid} since 10:00:00 in app: go test\n200\n"));
+    let with_env = |start: u32| {
+        needs(&limiter, "r", &says(&format!("from-{start}"))).env("HEAVY_RESOURCES", format!("r:{pid}:{start}"))
+    };
+    with_env(200).expect_exit(0);
+    let stale = limiter.queue("r", with_env(100));
+    limiter.assert_trace_stays(&["from-200"]);
+    drop(holder);
+    stale.expect_exit(0);
 }
 
 /// A holder of an older version writes no name, so it could be the job around this one.

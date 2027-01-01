@@ -42,8 +42,7 @@ Options:
 
 Queue:
   A normal slot goes to the directory that used the normal slots least in the last hour, unless a
-  job waited for 4 hours. Short jobs run in arrival order. New starts are held for a bounded time
-  while the machine is overloaded.
+  job waited for 4 hours. Short jobs run in arrival order.
   Up to 4 more jobs run in extra slots while the machine has room, short jobs first. Each one more
   needs a lower load, more free memory, more idle cores and little swapping, and from the
   second on they start at least 2 seconds apart. No running job is stopped when the room goes away.

@@ -156,8 +156,8 @@ def nested_plan(rng, bins, names, around, cleared, depth=1):
     # A nested job may wait for names that sort after those around it. Any other can be refused.
     later = [name for name in names if name > around]
     resources = sorted(rng.sample(later, min(len(later), rng.choice([0, 0, 1, 1, 2]))))
-    # A second clear under a borrower can exec with no observable holder.
-    clear = not cleared and rng.choice([True, False])
+    # An older version under a borrower runs a second cleared job with no observable holder.
+    clear = rng.choice([True, False]) and not (cleared and not names)
     around = max([around, *resources])
     steps = [nested_plan(rng, bins, names, around, cleared or clear, depth + 1)
              for _ in range(rng.choice([0, 0, 1, 2]) if depth < 3 else 0)]

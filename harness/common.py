@@ -96,13 +96,21 @@ class Children:
     def stop(self, p):
         if p not in self.live:
             return p.returncode
-        try:
-            with contextlib.suppress(ProcessLookupError):
+        # One signal can miss a process that is being forked, so repeat it until the group is empty.
+        give_up = time.monotonic() + 5
+        while True:
+            try:
                 os.killpg(p.pid, signal.SIGKILL)
-        except PermissionError:
-            # Darwin may report EPERM when only the unreaped leader remains.
-            if sys.platform != "darwin" or not self.finished(p):
-                raise
+            except ProcessLookupError:
+                break
+            except PermissionError:
+                # Darwin reports EPERM while only processes that end or wait to be reaped remain.
+                if sys.platform != "darwin":
+                    raise
+            if time.monotonic() > give_up:
+                raise TimeoutError(f"process group {p.pid} did not end")
+            p.poll()
+            time.sleep(.002)
         p.wait()
         self.live.remove(p)
         for stream in (p.stdin, p.stdout):

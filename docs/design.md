@@ -61,7 +61,7 @@ Nothing is stopped when the room goes away. The extra jobs run to their end and 
 
 The swap rule uses the rate, not the amount. Swap in use stays high for hours after the pressure ended, while pages being read back mean that programs are waiting for memory now.
 
-**Overload hold.** When load or memory is far past the limits because of work outside `heavy`, a free base slot stays closed for a bounded time. The bound matters. An outside program that never stops must not stop the queue.
+**Overload hold.** Off by default. With `overload.hold_seconds` set, a free base slot stays closed for that long when load or memory is far past the limits because of work outside `heavy`. The bound matters. An outside program that never stops must not stop the queue. It is off because it showed no gain in the two [benchmarks](benchmarks.md) that run short of memory: with a hold of 30 seconds the work ended no sooner, and the averages were slightly worse.
 
 ## Jobs inside jobs
 
