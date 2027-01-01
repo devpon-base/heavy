@@ -21,6 +21,9 @@ slots = 4
 # A short job that runs longer than this is stopped and starts again as a normal job.
 short_seconds = 120
 
+# Send a check that may start twice to the short lane when its last run was short.
+auto_short = true
+
 # Programs that start another program. heavy looks behind them for the real command.
 wrappers = ["env", "nice", "timeout", "gtimeout"]
 
@@ -120,13 +123,15 @@ unless = '\s--fix\b'
 
 `run` must match whole words at the start of the command, after any wrapper. The entry does not apply when `unless` matches. List only commands that write nothing but caches and build output.
 
+A check that passed in under a minute and then needs more than two is stopped and starts again. If your tests leave data behind when they are stopped, set `auto_short = false`. Then only `--short` uses the short lane.
+
 ## Environment variables
 
 These win over the file.
 
 | Variable | Meaning |
 | --- | --- |
-| `HEAVY_DIR` | the state directory |
+| `HEAVY_DIR` | the state directory, as an absolute path |
 | `HEAVY_SLOTS` | `slots` |
 | `HEAVY_SHORT_SECONDS` | `short_seconds` |
 | `HEAVY_MAX_LOAD` | the absolute 1-minute load below which the first extra slot opens. 0 closes every extra slot |

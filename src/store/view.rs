@@ -45,11 +45,14 @@ impl Rates {
         let counters = sys::counters();
         (self.idle_share, self.swap_in_bytes) = match (self.measured_from, counters) {
             (Some((at, before)), Some(after)) => {
-                let all = after.all_ticks.wrapping_sub(before.all_ticks);
-                let idle = after.idle_ticks.wrapping_sub(before.idle_ticks);
+                let all = after.all_ticks.checked_sub(before.all_ticks);
+                let idle = after.idle_ticks.checked_sub(before.idle_ticks);
                 let swapped_in = after.swap_in_bytes.checked_sub(before.swap_in_bytes);
                 // A counter that wrapped or went back gives no rate until the next look.
-                let idle_share = (all > 0 && idle <= all).then_some(idle as f64 / all as f64);
+                let idle_share = idle
+                    .zip(all)
+                    .filter(|(idle, all)| *all > 0 && idle <= all)
+                    .map(|(idle, all)| idle as f64 / all as f64);
                 (idle_share, swapped_in.map(|bytes| bytes as f64 / now.duration_since(at).as_secs_f64()))
             }
             _ => (None, None),

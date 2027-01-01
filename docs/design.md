@@ -45,7 +45,7 @@ Each pass of the waiting loop takes one look at the files and at the machine, th
 
 **Lanes.** A job is normal or short. Short jobs have one slot that no normal job can take, so a typecheck does not wait behind an hour of end-to-end tests. Short jobs run in arrival order, and use a normal slot when no normal job waits for it.
 
-**Fairness.** A free normal slot goes to the directory that used the normal slots least in the last hour. Git worktrees of one repository count as one directory. One project with twenty agents therefore cannot starve a project with one. A job that waited four hours goes first regardless.
+**Fairness.** A free normal slot goes to the working directory that used the normal slots least in the last hour. One directory with twenty agents therefore cannot starve a directory with one. A job that waited four hours goes first regardless.
 
 **Disagreement.** Waiters compute the turn on their own, and can disagree, for example when a sandbox denies one of them the log. A slot that stays free for 4.5 seconds goes to the oldest waiter. After 8.5 seconds anyone may take it.
 
@@ -80,6 +80,8 @@ Resources follow the same idea. A job takes its slot and every resource it needs
 - **Light work can be slower.** When all jobs together fit on the machine, no limiter at all finishes sooner. See [benchmarks.md](benchmarks.md).
 - **Killing only the wrapper.** If someone sends `kill -9` to `heavy` alone, its slot frees while its job still runs. Kill the process group instead. Other signals are forwarded to the job.
 - **The machine is the unit.** Jobs do not declare CPU or memory needs. `heavy` reads the total and does not predict the peak of a single job.
+- **Fairness goes by the name of the working directory.** Two worktrees with different names are two directories, and two projects that both run from a folder called `web` count as one.
+- **Free memory on macOS is an estimate.** It is the percentage that `memory_pressure` prints, which counts pages in use that the system could reclaim. The swap rate covers what it misses, from the second extra slot on.
 - **Readings lag.** The 1-minute load needs time to rise and fall. The settle time and the ramp exist to cover that.
 - **Containers.** Inside a container, load, idle cores and memory are those of the host or virtual machine, not of the container's own quota.
 - **Local file systems only.** `flock` on a network share is not reliable enough to depend on.

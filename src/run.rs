@@ -24,7 +24,8 @@ use crate::sys::{self, Exit};
 
 const STOP_GRACE: Duration = Duration::from_secs(10);
 const STOP_LOOK: Duration = Duration::from_millis(50);
-pub const CANNOT_START: i32 = 127;
+pub const NOT_FOUND: i32 = 127;
+pub const CANNOT_EXECUTE: i32 = 126;
 pub const CANNOT_QUEUE: i32 = 125;
 pub const CUT_FOR_GOOD: i32 = 124;
 
@@ -61,7 +62,8 @@ pub fn run(context: &Context, request: &Request) -> i32 {
         };
         if first {
             warn_of_skipped(&skipped);
-            if lane == Lane::Normal
+            if context.config.auto_short
+                && lane == Lane::Normal
                 && slot != SlotNeed::Shared
                 && is_known_short(context, request, key.as_deref(), &nesting)
             {
@@ -101,8 +103,13 @@ fn warn_of_skipped(skipped: &BTreeSet<ResourceName>) {
 /// Replaces this process with the command: it runs in the slot of the job around it.
 fn exec(request: &Request) -> i32 {
     let error = Command::new(&request.argv[0]).args(&request.argv[1..]).exec();
+    cannot_start(request, &error)
+}
+
+/// Says why the command did not start, and gives the exit code a shell would.
+fn cannot_start(request: &Request, error: &std::io::Error) -> i32 {
     say(&format!("{}: {error}", request.argv[0].to_string_lossy()));
-    CANNOT_START
+    if error.kind() == ErrorKind::NotFound { NOT_FOUND } else { CANNOT_EXECUTE }
 }
 
 /// Whether a job can go to the short lane unasked, where past the limit it is stopped and starts again.
@@ -194,8 +201,7 @@ impl Job<'_> {
             Ok(child) => child.id(),
             Err(error) => {
                 sys::stop_forwarding();
-                say(&format!("{}: {error}", request.argv[0].to_string_lossy()));
-                return Outcome::Done(CANNOT_START);
+                return Outcome::Done(cannot_start(request, &error));
             }
         };
         sys::forward_to(child);
@@ -203,7 +209,9 @@ impl Job<'_> {
         std::thread::spawn(move || sender.send(sys::wait_for_exit(child)));
         let limit = (self.lane == Lane::Short && self.slot != SlotNeed::Shared)
             .then(|| Duration::try_from_secs_f64(config.short_seconds).unwrap_or(Duration::MAX));
-        let (exit, cut, stopped_whole_tree) = match limit.map(|limit| exits.recv_timeout(limit)) {
+        // A job can end just after the limit passed, and then it must not start again.
+        let in_time = limit.map(|limit| exits.recv_timeout(limit).or_else(|_| exits.try_recv()));
+        let (exit, cut, stopped_whole_tree) = match in_time {
             None => (ended(exits.recv().ok()), false, true),
             Some(Ok(exit)) => (ended(Some(exit)), false, true),
             Some(Err(_)) => {

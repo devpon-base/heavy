@@ -19,3 +19,8 @@ pub fn say(message: &str) {
         let _ = finished.recv_timeout(MESSAGE_WAIT);
     }
 }
+
+/// Prints what a command was asked for. A reader that left, as `head` does, is no error.
+pub fn show(text: &str) {
+    let _ = std::io::stdout().write_all(text.as_bytes());
+}

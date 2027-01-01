@@ -9,6 +9,9 @@ use std::sync::atomic::{AtomicI32, Ordering};
 
 use crate::model::Pid;
 
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+compile_error!("heavy runs on Linux and macOS");
+
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
@@ -86,8 +89,10 @@ pub fn counters() -> Option<Counters> {
     os::counters()
 }
 
+/// The cores of the machine, not the share of them a container may use: the load is the machine's too.
 pub fn cores() -> u32 {
-    std::thread::available_parallelism().map_or(1, |cores| cores.get() as u32)
+    // SAFETY: `sysconf` takes a plain number.
+    u32::try_from(unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }).unwrap_or(1).max(1)
 }
 
 /// Opens a file of this user with `options`, creating it when it is not there.
@@ -106,6 +111,12 @@ pub fn open_own(options: &mut OpenOptions, path: &Path) -> io::Result<File> {
 /// Takes the exclusive BSD lock of `file` when nobody holds it. Closing the file is the only way it is released.
 pub fn try_lock(file: &File) -> io::Result<bool> {
     flock(file, libc::LOCK_EX | libc::LOCK_NB)
+}
+
+/// Whether nobody holds the lock of `file` exclusively. The look takes a shared lock, so two looks at once
+/// do not take each other for a holder.
+pub fn is_unlocked(file: &File) -> io::Result<bool> {
+    flock(file, libc::LOCK_SH | libc::LOCK_NB)
 }
 
 /// Waits for the exclusive lock of a file no other process has reason to hold for long.
@@ -164,8 +175,18 @@ pub fn clock_text() -> String {
 static CHILD: AtomicI32 = AtomicI32::new(0);
 static FIRST_STOP: AtomicI32 = AtomicI32::new(0);
 
+/// Whether Ctrl+C in the terminal reaches this process, and with it the job, which is in the same group.
+fn is_in_the_foreground() -> bool {
+    // SAFETY: both calls take plain numbers and may run in a signal handler.
+    (0..3).any(|fd| unsafe { libc::tcgetpgrp(fd) == libc::getpgrp() })
+}
+
 extern "C" fn forward(signal: libc::c_int) {
     let _ = FIRST_STOP.compare_exchange(0, signal, Ordering::SeqCst, Ordering::SeqCst);
+    // Many tools take a second interrupt as an order to stop without cleaning up.
+    if signal == libc::SIGINT && is_in_the_foreground() {
+        return;
+    }
     let child = CHILD.load(Ordering::SeqCst);
     if child > 0 {
         // SAFETY: `kill` is safe to call from a signal handler.
@@ -175,9 +196,15 @@ extern "C" fn forward(signal: libc::c_int) {
 
 fn handle_stop_signals(handler: libc::sighandler_t) {
     for signal in STOP_SIGNALS {
-        // SAFETY: the handler only touches atomics and calls `kill`. SA_RESTART keeps a wait from failing.
+        // SAFETY: the handler only touches atomics and makes calls that a handler may make. SA_RESTART keeps a
+        // wait from failing.
         unsafe {
             let mut action: libc::sigaction = std::mem::zeroed();
+            // `nohup` ignores SIGHUP for the job too, and a signal with a handler is reset to end it.
+            libc::sigaction(signal, std::ptr::null(), &mut action);
+            if action.sa_sigaction == libc::SIG_IGN {
+                continue;
+            }
             action.sa_sigaction = handler;
             action.sa_flags = libc::SA_RESTART;
             libc::sigemptyset(&mut action.sa_mask);

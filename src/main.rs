@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use heavy::classify::{self, Disk};
 use heavy::cli::{self, Command};
 use heavy::config::{self, Loaded, Source};
-use heavy::message::say;
+use heavy::message::{say, show};
 use heavy::model::{Lane, Request, ResourceName};
 use heavy::place::Inherited;
 use heavy::run::{self, CANNOT_QUEUE, Context};
@@ -31,11 +31,11 @@ fn heavy_main(args: Vec<OsString>) -> i32 {
     };
     match command {
         Command::Help => {
-            println!("{}\n\n{}", cli::USAGE, cli::HELP);
+            show(&format!("{}\n\n{}\n", cli::USAGE, cli::HELP));
             return 0;
         }
         Command::Version => {
-            println!("heavy {}", env!("CARGO_PKG_VERSION"));
+            show(&format!("heavy {}\n", env!("CARGO_PKG_VERSION")));
             return 0;
         }
         _ => {}
@@ -49,6 +49,10 @@ fn heavy_main(args: Vec<OsString>) -> i32 {
                 return CANNOT_QUEUE;
             }
         };
+    if directory.is_relative() {
+        say("HEAVY_DIR must be an absolute path: a job that changes its directory would queue somewhere else");
+        return CANNOT_QUEUE;
+    }
     let (file, unreadable) = match std::fs::read_to_string(directory.join(config::FILE_NAME)) {
         Ok(text) => (Some(text), None),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => (None, None),
@@ -61,12 +65,12 @@ fn heavy_main(args: Vec<OsString>) -> i32 {
     match command {
         Command::Config => show_config(&loaded, &directory.to_string_lossy(), directory_source),
         Command::Status => {
-            print!("{}", status::status(&store, &loaded.config));
+            show(&status::status(&store, &loaded.config));
             0
         }
         Command::Report { days } => {
             let log = std::fs::read(store.log_path()).unwrap_or_default();
-            print!("{}", journal::report(&log, epoch_seconds() - f64::from(days) * 86400.0));
+            show(&journal::report(&log, epoch_seconds() - f64::from(days) * 86400.0));
             0
         }
         Command::Run { lane, resources, argv } => {
@@ -80,7 +84,7 @@ fn heavy_main(args: Vec<OsString>) -> i32 {
 }
 
 fn show_config(loaded: &Loaded, directory: &str, directory_source: Source) -> i32 {
-    print!("{}", loaded.describe(directory, directory_source));
+    show(&loaded.describe(directory, directory_source));
     for problem in &loaded.problems {
         eprintln!("heavy: {problem}");
     }

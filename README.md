@@ -20,7 +20,7 @@ Every coding agent starts test suites as if it had the machine to itself. With t
 - **A few slots for the whole machine.** Four by default, across every project and agent.
 - **More when there is room.** Up to four extra jobs start while load, memory, idle cores and swap activity all say that the machine can take them.
 - **Short checks do not wait behind long suites.** One slot is kept for them.
-- **Projects share fairly.** The next slot goes to the project that used the machine least in the last hour.
+- **Projects share fairly.** The next slot goes to the directory that used the slots least in the last hour.
 - **One at a time where it matters.** A simulator, a license or a staging database can be held by one job only.
 - **Crash-proof.** The kernel holds the locks. Kill any process at any moment and its slot is free again.
 

@@ -64,7 +64,7 @@ fn cut_name(name: &str) -> &str {
 }
 
 impl Row<'_> {
-    /// The line for the log, ended at `now`. The first eleven keys are the ones every version reads.
+    /// The line for the log, ended at `now`. Keys are only ever added, because older versions read the same log.
     pub fn encode(&self, now: f64) -> String {
         let mut row = Map::new();
         let mut put = |key: &str, value: Value| row.insert(key.to_owned(), value);

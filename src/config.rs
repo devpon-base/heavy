@@ -113,6 +113,8 @@ pub struct Restartable {
 pub struct Config {
     pub policy: Policy,
     pub short_seconds: f64,
+    /// Whether a restartable check whose last run was short goes to the short lane unasked.
+    pub auto_short: bool,
     pub wrappers: Vec<String>,
     /// With a variable of such a name set, a test can write to a database that outlives it.
     pub never_restart_env: Regex,
@@ -133,6 +135,7 @@ pub struct Loaded {
     /// What was wrong with the file or the env. The job still runs, on the values that were right.
     pub problems: Vec<String>,
     pub file_is_valid: bool,
+    cores: f64,
     sources: BTreeMap<&'static str, Source>,
 }
 
@@ -175,6 +178,7 @@ struct FileValues {
     ramp_cores: Option<f64>,
     ramp_memory_percent: Option<f64>,
     short_seconds: Option<f64>,
+    auto_short: Option<bool>,
     wrappers: Option<Vec<String>>,
     never_restart_env: Option<Regex>,
     overload_load_per_core: Option<f64>,
@@ -233,9 +237,10 @@ pub fn load(file: Option<&str>, env: impl Fn(&str) -> Option<String>, cores: u32
     from_file("ramp.cores", values.ramp_cores.is_some());
     from_file("ramp.memory_percent", values.ramp_memory_percent.is_some());
     from_file("short_seconds", values.short_seconds.is_some());
+    from_file("auto_short", values.auto_short.is_some());
     from_file("wrappers", values.wrappers.is_some());
     from_file("never_restart_env", values.never_restart_env.is_some());
-    from_file("overload.load", values.overload_load_per_core.is_some());
+    from_file("overload.load_per_core", values.overload_load_per_core.is_some());
     from_file("overload.min_free_percent", values.overload_min_free_percent.is_some());
     from_file("overload.hold_seconds", values.hold_seconds.is_some());
     from_file("overload.floor", values.hold_floor.is_some());
@@ -289,6 +294,7 @@ pub fn load(file: Option<&str>, env: impl Fn(&str) -> Option<String>, cores: u32
             hold_floor: values.hold_floor.unwrap_or(2),
         },
         short_seconds: env_short_seconds.or(values.short_seconds).unwrap_or(120.0),
+        auto_short: values.auto_short.unwrap_or(true),
         wrappers: values.wrappers.unwrap_or_else(|| DEFAULT_WRAPPERS.map(str::to_owned).to_vec()),
         never_restart_env: values
             .never_restart_env
@@ -296,7 +302,7 @@ pub fn load(file: Option<&str>, env: impl Fn(&str) -> Option<String>, cores: u32
         resources,
         restartable,
     };
-    Loaded { config, problems, file_is_valid, sources }
+    Loaded { config, problems, file_is_valid, cores, sources }
 }
 
 const MAX_SLOTS: u16 = 64;
@@ -319,6 +325,7 @@ fn parse_file(text: &str) -> (FileValues, Vec<String>) {
         values.slots = top.integer("slots", 1, MAX_SLOTS);
         values.settle_seconds = top.number("settle_seconds", 0.0);
         values.short_seconds = top.number("short_seconds", 0.001);
+        values.auto_short = top.boolean("auto_short");
         values.wrappers = top.strings("wrappers");
         values.never_restart_env = top.pattern("never_restart_env");
     }
@@ -468,6 +475,11 @@ impl Reader<'_> {
         }
     }
 
+    fn boolean(&mut self, key: &str) -> Option<bool> {
+        let value = self.table.remove(key)?;
+        value.as_bool().or_else(|| self.wrong(key, "true or false"))
+    }
+
     fn strings(&mut self, key: &str) -> Option<Vec<String>> {
         let value = self.table.remove(key)?;
         let strings =
@@ -514,6 +526,7 @@ impl Loaded {
         line("dir", directory.to_owned(), directory_source);
         line("slots", policy.layout.slots.to_string(), source("slots"));
         line("short_seconds", config.short_seconds.to_string(), source("short_seconds"));
+        line("auto_short", config.auto_short.to_string(), source("auto_short"));
         line("wrappers", format!("{:?}", config.wrappers), source("wrappers"));
         line("never_restart_env", format!("{:?}", config.never_restart_env.as_str()), source("never_restart_env"));
         if policy.ranks.is_empty() {
@@ -537,9 +550,10 @@ impl Loaded {
         }
         line("settle_seconds", policy.settle_seconds.to_string(), source("settle_seconds"));
         line("ramp.seconds", policy.ramp.seconds.to_string(), source("ramp.seconds"));
-        line("ramp.idle_share", policy.ramp.idle_share.to_string(), source("ramp.cores"));
+        line("ramp.cores", (policy.ramp.idle_share * self.cores).to_string(), source("ramp.cores"));
         line("ramp.memory_percent", policy.ramp.free_percent.to_string(), source("ramp.memory_percent"));
-        line("overload.load", policy.overload.max_load.to_string(), source("overload.load"));
+        let load_per_core = policy.overload.max_load / self.cores;
+        line("overload.load_per_core", load_per_core.to_string(), source("overload.load_per_core"));
         line(
             "overload.min_free_percent",
             policy.overload.min_free_percent.to_string(),

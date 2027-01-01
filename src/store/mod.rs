@@ -96,7 +96,7 @@ impl Store {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return LockState::Free,
             Err(_) => return LockState::Denied,
         };
-        match sys::try_lock(&file) {
+        match sys::is_unlocked(&file) {
             Ok(true) => LockState::Free,
             Ok(false) => {
                 let mut text = Vec::new();

@@ -69,7 +69,8 @@ Environment:
 
 Exit codes:
   the command's own, or 128 plus the signal that ended it
-  127  the command cannot start
+  127  the command was not found
+  126  the command cannot be executed
   125  the job cannot queue, as on a full disk, or waiting for its resource could deadlock
   124  a short job ran over its limit and cannot start again
   2    wrong usage, or an invalid configuration file with --config";
