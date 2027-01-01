@@ -67,3 +67,22 @@ fn the_status_names_the_directory_of_a_job() {
     assert!(status.starts_with(&format!("slot 0: busy pid {} since ", job.pid())), "{status}");
     assert!(status.contains(&format!(" in some place: sh -c {HOLD}\n")), "{status}");
 }
+
+#[test]
+fn the_status_counts_every_job_that_waits_for_a_resource() {
+    let limiter = Limiter::new(4);
+    let licensed = |script: &str| limiter.heavy(&["--resource", "license", "sh", "-c", script]);
+    let holder = licensed(HOLD).hold();
+    let _waiters = [(); 2].map(|()| limiter.queue("license", licensed("true")));
+    let status = limiter.status();
+    assert!(status.contains(&format!("license: held by pid {}, 2 waiting\n", holder.pid())), "{status}");
+}
+
+#[test]
+fn the_status_names_a_resource_that_was_never_used_but_is_waited_for() {
+    let limiter = Limiter::new(2);
+    let _holder = limiter.hold();
+    let _waiter = limiter.queue("license", limiter.heavy(&["--resource", "license", "true"]));
+    let status = limiter.status();
+    assert!(status.contains("license: not held, 1 waiting\n"), "{status}");
+}
