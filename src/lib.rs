@@ -3,6 +3,7 @@
 
 pub mod classify;
 pub mod config;
+pub mod journal;
 pub mod model;
 pub mod policy;
 pub mod sys;
