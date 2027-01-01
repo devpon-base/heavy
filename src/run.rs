@@ -54,7 +54,7 @@ pub fn run(context: &Context, request: &Request) -> i32 {
     let mut first = true;
     loop {
         let (slot, wait_for, may_wait) = match Plan::of(&request.needs, &nesting) {
-            Plan::Exec => return exec(context.store, request, nesting.place),
+            Plan::Exec => return exec(context, request, nesting.place),
             Plan::Supervise { slot, wait_for, may_wait } => (slot, wait_for, may_wait),
         };
         if first
@@ -88,17 +88,17 @@ pub fn run(context: &Context, request: &Request) -> i32 {
 }
 
 /// Replaces this process with the command: it runs in the slot of the job around it.
-fn exec(store: &Store, request: &Request, place: Place) -> i32 {
+fn exec(context: &Context, request: &Request, place: Place) -> i32 {
     let mut command = Command::new(&request.argv[0]);
-    name_shared_slot(&mut command, store, place);
+    name_shared_slot(&mut command, context, place);
     let error = command.args(&request.argv[1..]).exec();
     cannot_start(request, &error)
 }
 
 /// Tells a job in the slot of another which job that is. Its caller may have cleared the env.
-fn name_shared_slot(command: &mut Command, store: &Store, place: Place) {
+fn name_shared_slot(command: &mut Command, context: &Context, place: Place) {
     let Place::Shares { holder } = place else { return };
-    if let Some((held, lender)) = place::shared_slot_env(store, holder) {
+    if let Some((held, lender)) = place::shared_slot_env(context.store, &context.inherited, holder) {
         command.env(HELD_ENV, held).env(LENDER_ENV, lender);
     }
 }
@@ -188,7 +188,7 @@ impl Job<'_> {
             };
             command.env(HELD_ENV, format!("{} {holder_pid}", grant.slot)).env(LENDER_ENV, lender);
         } else {
-            name_shared_slot(&mut command, store, self.nesting.place);
+            name_shared_slot(&mut command, self.context, self.nesting.place);
         }
         if !self.wait_for.is_empty() {
             command.env(

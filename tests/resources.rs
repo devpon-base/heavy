@@ -192,6 +192,28 @@ fn a_saved_env_gives_no_share_in_a_resource_that_was_taken_again() {
     stale.expect_exit(0);
 }
 
+/// Its slot went to another job meanwhile, and what it starts must not run in that one's slot.
+#[test]
+fn a_job_that_waited_for_a_resource_past_the_end_of_the_job_around_it_shares_no_slot() {
+    let limiter = Limiter::new(1);
+    let other_job = limiter.command(&["sleep", "100"]).start();
+    let resource =
+        limiter.lock_file("r.lock", &format!("pid {} since 10:00:00 in app: go test\n200\n", other_job.pid()));
+    limiter.tool("step", &format!("#!/bin/sh\n{}\nheavy sh -c '{}'\n", says("step"), says("inner")));
+    let outer = limiter.sh("heavy --resource r step & wait-for end").start();
+    common::wait_until("the step to wait", || outer.stderr().contains("one job at a time may use r"));
+    let next = limiter.sh(&format!("{}; cat; {}", says("start"), says("end"))).until_released();
+    let mut next = limiter.queue("normal", next);
+    limiter.touch("end");
+    outer.expect_exit(0);
+    limiter.wait_for_trace(&["start"]);
+    drop(resource);
+    limiter.wait_for_trace(&["start", "step"]);
+    limiter.assert_trace_stays(&["start", "step"]);
+    next.release();
+    limiter.wait_for_trace(&["start", "step", "end", "inner"]);
+}
+
 /// A holder of an older version writes no name, so it could be the job around this one.
 #[test]
 fn a_nested_job_is_refused_a_resource_whose_holder_has_no_name() {

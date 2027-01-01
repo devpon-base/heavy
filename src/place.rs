@@ -192,10 +192,20 @@ pub fn resources_env(ancestors_hold: &AncestorResources, mine: &BTreeSet<Resourc
     inherited.chain(mine.iter().map(|name| format!("{name}:{own}"))).collect::<Vec<_>>().join(" ")
 }
 
-/// The values of `HEAVY_HELD` and `HEAVY_LENDER` for a job that runs in the slot of `holder`, whose own env may be gone.
-pub fn shared_slot_env(store: &Store, holder: JobId) -> Option<(String, String)> {
+/// The values of `HEAVY_HELD` and `HEAVY_LENDER` for a job that runs in the slot of `holder`, when `env` lost them.
+/// An env that still names the slot can also name the borrower around it, so it stays as it is.
+/// `None` too once `holder` ended: the slot can be another job's by now.
+pub fn shared_slot_env(store: &Store, env: &Inherited, holder: JobId) -> Option<(String, String)> {
+    if place_in_kept_env(store, env).is_some() {
+        return None;
+    }
     let slot = holder.slot;
     let lender = store.job_at(slot, &store.slot_path(slot))?;
-    let inside = if lender.pid == holder.pid { lender.to_string() } else { format!("{lender} {}", holder.pid) };
+    let inside = if lender == holder {
+        lender.to_string()
+    } else {
+        let borrower = store.job_at(slot, &store.loan_path(slot)).filter(|borrower| *borrower == holder)?;
+        format!("{lender} {}", borrower.pid)
+    };
     Some((format!("{slot} {}", lender.pid), inside))
 }

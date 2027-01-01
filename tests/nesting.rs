@@ -276,6 +276,19 @@ mod in_a_sandbox {
         limiter.sandboxed("(deny process-info-pidinfo)", &["sh", "-c", script]).expect_exit(7);
     }
 
+    /// The `heavy` between them keeps its env, and with it the name of the borrower.
+    #[test]
+    fn a_job_deep_inside_a_borrower_runs_where_the_process_tree_is_hidden() {
+        let limiter = Limiter::new(1);
+        let hidden = r#"env -u HEAVY_HELD sandbox-exec -p "$PROFILE" heavy sh -c 'exit 7'"#;
+        limiter.tool("step", &format!("#!/bin/sh\n{hidden}\n"));
+        limiter.tool("borrower", "#!/bin/sh\nheavy step\n");
+        limiter
+            .sh("env -u HEAVY_HELD heavy borrower; exit $?")
+            .env("PROFILE", sandbox_profile("(deny process-info-pidinfo)"))
+            .expect_exit(7);
+    }
+
     #[test]
     fn a_nested_job_borrows_where_ps_is_denied() {
         let limiter = Limiter::new(1);

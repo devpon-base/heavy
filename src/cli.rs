@@ -51,8 +51,9 @@ Queue:
 
 Nesting:
   A heavy started inside a heavy job shares that job's slot. When the job cleared HEAVY_HELD from
-  its env, its nested jobs borrow the slot one at a time, in arrival order. Keep HEAVY_LENDER in a
-  sandbox that hides the process tree: without both, a nested job waits behind the job it is part of.
+  its env, its nested jobs borrow the slot one at a time, in arrival order. Keep HEAVY_LENDER
+  and HEAVY_RESOURCES in a sandbox that hides the process tree: without them, a nested job can wait
+  behind the job it is part of.
 
 Files:
   $HEAVY_DIR/config.toml    slots, limits, resources and restartable checks

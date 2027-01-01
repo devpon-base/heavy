@@ -101,7 +101,7 @@ A name has lowercase letters, digits and hyphens. One resource, `unity`, is buil
 
 A job holds all its resources for its whole run. A job inside it that needs a second resource waits for it only when the name sorts after the ones already held, so that no two jobs can wait for each other. Otherwise it takes the resource if it is free, and exits with status 125 if it is not. To avoid that, name every resource on the outermost `heavy`.
 
- When only one step needs a resource, name it at that step, from inside the job. The step then gives it back when it ends:
+When only one step needs a resource, name it at that step, from inside the job. The step then gives it back when it ends:
 
 ```sh
 heavy ./ui-tests.sh
