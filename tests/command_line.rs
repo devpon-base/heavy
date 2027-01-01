@@ -1,0 +1,97 @@
+//! What a user gives `heavy` and gets back: arguments, streams, exit codes, the env and the configuration file.
+
+mod common;
+
+use std::ffi::OsStr;
+use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::os::fd::OwnedFd;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::net::UnixStream;
+use std::process::Stdio;
+
+use common::{HEAVY, Limiter, within_deadline};
+
+#[test]
+fn heavy_ends_with_the_exit_code_of_its_job() {
+    let limiter = Limiter::new(2);
+    limiter.sh("exit 7").expect_exit(7);
+    limiter.heavy(&["true"]).expect_exit(0);
+    limiter.heavy(&["/no/such/program"]).expect_exit(127);
+}
+
+#[test]
+fn wrong_usage_exits_2_and_shows_the_usage() {
+    let limiter = Limiter::new(2);
+    for words in [&[][..], &["--short"], &["--no-such-option", "true"]] {
+        let job = limiter.heavy(words).expect_exit(2);
+        assert!(job.stderr().contains("Usage: heavy"), "{}", job.stderr());
+    }
+}
+
+#[test]
+fn an_invalid_configuration_file_is_reported_and_loses_no_job() {
+    let limiter = Limiter::new(2).configured("slots = 0\n");
+    let job = limiter.sh("exit 7").expect_exit(7);
+    assert!(job.stderr().contains("slots must be"), "{}", job.stderr());
+    let config = limiter.heavy(&["--config"]).expect_exit(2);
+    assert!(config.stdout().contains("slots = 2  (HEAVY_SLOTS)"), "{}", config.stdout());
+    limiter.configured("slots = 3\n").heavy(&["--config"]).expect_exit(0);
+}
+
+#[test]
+fn an_argument_that_is_not_text_reaches_the_job() {
+    let limiter = Limiter::new(1);
+    let job = limiter.sh(r#"printf %s "$1""#).arg("sh").arg(OsStr::from_bytes(b"bad-\xff")).expect_exit(0);
+    assert_eq!(job.stdout_bytes(), b"bad-\xff");
+}
+
+#[test]
+fn heavy_needs_no_program_on_the_path() {
+    let limiter = Limiter::new(2);
+    let _holder = limiter.hold();
+    let script = r#"unset HEAVY_HELD; "$HEAVY" /bin/sh -c 'exit 7'; exit $?"#;
+    let launch = limiter.heavy(&["--short", "/bin/sh", "-c", script]);
+    launch.env("PATH", "/no/such/directory").env("HEAVY", HEAVY).expect_exit(7);
+}
+
+#[test]
+fn a_job_that_removes_its_directory_keeps_its_exit_code() {
+    let limiter = Limiter::new(1);
+    limiter.sh(r#"rmdir "$ROOT/gone"; exit 5"#).in_directory("gone").expect_exit(5);
+    assert!(!limiter.root.join("gone").exists());
+}
+
+#[test]
+fn a_waiting_job_runs_after_the_reader_of_its_stderr_is_gone() {
+    let limiter = Limiter::new(1);
+    let mut holder = limiter.hold();
+    let mut job = limiter.sh("exit 7").with_stderr(Stdio::piped()).start();
+    let mut stderr = BufReader::new(job.take_stderr());
+    let (line, stderr) = within_deadline("the job to say that it waits", move || {
+        let mut line = String::new();
+        stderr.read_line(&mut line).unwrap();
+        (line, stderr)
+    });
+    assert!(line.contains("waiting"), "{line}");
+    drop(stderr);
+    holder.release();
+    job.expect_exit(7);
+}
+
+#[test]
+fn a_waiting_job_runs_while_nobody_reads_its_full_stderr() {
+    let limiter = Limiter::new(1);
+    let mut holder = limiter.hold();
+    let (_never_read, mut full) = UnixStream::pair().unwrap();
+    full.set_nonblocking(true).unwrap();
+    let error = loop {
+        if let Err(error) = full.write(&[b'x'; 512]) {
+            break error;
+        }
+    };
+    assert_eq!(error.kind(), ErrorKind::WouldBlock);
+    full.set_nonblocking(false).unwrap();
+    let job = limiter.queue("normal", limiter.sh("exit 7").with_stderr(OwnedFd::from(full)));
+    holder.release();
+    job.expect_exit(7);
+}
