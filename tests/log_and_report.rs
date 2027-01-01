@@ -1,0 +1,69 @@
+//! What the limiter tells about its jobs: the log, `--report` and `--status`.
+
+mod common;
+
+use std::time::Instant;
+
+use common::{HOLD, Limiter};
+
+#[test]
+fn the_log_times_a_job() {
+    let limiter = Limiter::new(2);
+    let began = Instant::now();
+    limiter.sh("sleep 0.5; exit 3").expect_exit(3);
+    let elapsed = began.elapsed().as_secs_f64();
+    let [[lane, job, exit, waited, ran]] = &limiter.log(["lane", "job", "exit", "waited", "ran"])[..] else {
+        panic!("one job is logged")
+    };
+    assert_eq!([lane, job, exit], ["normal", "sh", "3"]);
+    let (waited, ran) = (waited.parse::<f64>().unwrap(), ran.parse::<f64>().unwrap());
+    // Each of the two is rounded to a tenth.
+    assert!(ran >= 0.5 && waited + ran <= elapsed + 0.1, "waited {waited}s and ran {ran}s in {elapsed}s");
+}
+
+#[test]
+fn the_log_names_a_command_without_giving_an_argument_away() {
+    let limiter = Limiter::new(2);
+    limiter.heavy(&["true", "password=hunter2"]).expect_exit(0);
+    let [[key]] = &limiter.log(["key"])[..] else { panic!("one job is logged") };
+    assert!(key.len() == 8 && key.bytes().all(|byte| byte.is_ascii_hexdigit()), "{key}");
+    let log = std::fs::read_to_string(limiter.directory().join("log.jsonl")).unwrap();
+    assert!(!log.contains("hunter2"), "{log}");
+}
+
+#[test]
+fn the_log_says_how_many_jobs_ran_beside_each() {
+    let limiter = Limiter::new(1).with_headroom();
+    let mut holder = limiter.hold();
+    limiter.heavy(&["true"]).expect_exit(0);
+    holder.release();
+    holder.expect_exit(0);
+    assert_eq!(limiter.log(["job", "slot", "beside"]), [["true", "1", "1"], ["sh", "0", "0"]]);
+}
+
+#[test]
+fn the_report_gives_the_wait_of_each_lane() {
+    let limiter = Limiter::new(2);
+    assert_eq!(limiter.heavy(&["--report"]).expect_exit(0).stdout(), "no jobs logged\n");
+    limiter.heavy(&["true"]).expect_exit(0);
+    limiter.heavy(&["--short", "true"]).expect_exit(0);
+    let report = limiter.heavy(&["--report", "1"]).expect_exit(0).stdout();
+    for lane in ["short", "normal"] {
+        assert!(report.contains(&format!("{lane}: 1 jobs, median wait 0s")), "{report}");
+    }
+}
+
+#[test]
+fn the_status_has_a_line_for_each_slot() {
+    let status = Limiter::new(3).status();
+    assert_eq!(status, "slot 0: free\nslot 1: free\nslot 2: free\nslot 3: free\n");
+}
+
+#[test]
+fn the_status_names_the_directory_of_a_job() {
+    let limiter = Limiter::new(2);
+    let job = limiter.sh(HOLD).in_directory("some place").hold();
+    let status = limiter.status();
+    assert!(status.starts_with(&format!("slot 0: busy pid {} since ", job.pid())), "{status}");
+    assert!(status.contains(&format!(" in some place: sh -c {HOLD}\n")), "{status}");
+}
