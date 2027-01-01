@@ -265,13 +265,21 @@ impl HolderText {
 pub enum Place {
     Top,
     /// Inside a job whose slot it may use at once.
-    Shares {
-        holder: JobId,
-    },
+    Shares(SharedSlot),
     /// Inside a job that cleared its env: its nested jobs use the slot one at a time.
     Borrows {
         lender: JobId,
     },
+}
+
+/// A slot that this process may use, and the running jobs around it that use it too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SharedSlot {
+    pub index: SlotIndex,
+    /// The job that holds the slot. `None` when that one ended and the job that borrowed from it still runs.
+    pub lender: Option<JobId>,
+    /// The nested job that borrowed the slot, when this process is inside that one.
+    pub borrower: Option<JobId>,
 }
 
 /// The `heavy` that holds a resource. The start tells the second start of a short job, with the same pid, from the first.
@@ -362,8 +370,8 @@ impl Plan {
         let in_order = around.held.keys().next_back().is_none_or(|last| wait_for.iter().all(|name| name > last));
         let may_wait = in_order && !around.may_hold_more;
         let slot = match nesting.place {
-            Place::Shares { .. } if wait_for.is_empty() => return Plan::Exec,
-            Place::Shares { .. } => SlotNeed::Shared,
+            Place::Shares(_) if wait_for.is_empty() => return Plan::Exec,
+            Place::Shares(_) => SlotNeed::Shared,
             Place::Borrows { lender } => SlotNeed::OwnOrLoan(lender),
             Place::Top => SlotNeed::Own,
         };
@@ -384,6 +392,10 @@ mod tests {
             held: names(list).into_iter().map(|name| (name, HeldBy { pid: 77, start: None })).collect(),
             may_hold_more: false,
         }
+    }
+
+    fn shared() -> Place {
+        Place::Shares(SharedSlot { index: SlotIndex(0), lender: Some(job(0)), borrower: None })
     }
 
     fn job(slot: u16) -> JobId {
@@ -465,11 +477,7 @@ mod tests {
 
     #[test]
     fn a_nested_job_runs_at_once_unless_it_needs_a_resource_nobody_around_it_holds() {
-        let shares = |list: &[&str]| Nesting {
-            place: Place::Shares { holder: job(0) },
-            tree_hidden: false,
-            ancestors_hold: held(list),
-        };
+        let shares = |list: &[&str]| Nesting { place: shared(), tree_hidden: false, ancestors_hold: held(list) };
         assert_eq!(Plan::of(&names(&[]), &shares(&[])), Plan::Exec);
         assert_eq!(Plan::of(&names(&["a"]), &shares(&["a"])), Plan::Exec);
         assert_eq!(
@@ -480,8 +488,7 @@ mod tests {
 
     #[test]
     fn a_nested_job_waits_for_a_second_resource_only_in_name_order() {
-        let holds_b =
-            Nesting { place: Place::Shares { holder: job(0) }, tree_hidden: false, ancestors_hold: held(&["b"]) };
+        let holds_b = Nesting { place: shared(), tree_hidden: false, ancestors_hold: held(&["b"]) };
         let waits = |needs: &[&str]| match Plan::of(&names(needs), &holds_b) {
             Plan::Supervise { wait_for, may_wait, .. } => (wait_for, may_wait),
             Plan::Exec => panic!("it needs a resource"),

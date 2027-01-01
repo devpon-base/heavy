@@ -115,6 +115,37 @@ fn nested_jobs_keep_their_order_when_they_spell_the_directory_differently() {
     assert_eq!(limiter.trace(), ["older", "newer"]);
 }
 
+const CLEARS: [&str; 3] = ["", "env -u HEAVY_HELD ", "env -u HEAVY_HELD -u HEAVY_LENDER -u HEAVY_RESOURCES "];
+
+/// Runs four jobs inside each other, where a job waits for good when it takes itself for a stranger to the ones
+/// around it. `starts[i]` is what stands before the `heavy` of level `i + 1`.
+fn run_chains(chains: impl Iterator<Item = [String; 3]>) {
+    let chains: Vec<_> = chains.flat_map(|starts| [(starts.clone(), false), (starts, true)]).collect();
+    let run = |(starts, with_resources): &([String; 3], bool)| {
+        let limiter = Limiter::new(1);
+        let heavy = |name: &str| if *with_resources { format!("heavy --resource {name}") } else { "heavy".into() };
+        for (level, (start, name)) in starts.iter().zip(["b", "c", "d"]).enumerate() {
+            limiter.tool(
+                &format!("level{level}"),
+                &format!("#!/bin/sh\n{start}{} level{}; exit $?\n", heavy(name), level + 1),
+            );
+        }
+        limiter.tool("level3", "#!/bin/sh\nexit 7\n");
+        let job = limiter.sh(&format!("{} level0; exit $?", heavy("a"))).start();
+        assert_eq!(job.exit_code(), 7, "{starts:?}, resources: {with_resources}\n{}", job.stderr());
+    };
+    std::thread::scope(|scope| {
+        for part in chains.chunks(chains.len().div_ceil(4)) {
+            scope.spawn(move || part.iter().for_each(run));
+        }
+    });
+}
+
+#[test]
+fn a_job_at_any_depth_runs_whatever_the_jobs_around_it_cleared() {
+    run_chains((0..27).map(|n| [n / 9, n / 3 % 3, n % 3].map(|clear| CLEARS[clear].to_owned())));
+}
+
 #[test]
 fn nested_jobs_get_slots_of_their_own_in_arrival_order() {
     let limiter = Limiter::new(3);
@@ -287,6 +318,17 @@ mod in_a_sandbox {
             .sh("env -u HEAVY_HELD heavy borrower; exit $?")
             .env("PROFILE", sandbox_profile("(deny process-info-pidinfo)"))
             .expect_exit(7);
+    }
+
+    /// From one level on the process tree is hidden. The jobs clear no more than `HEAVY_HELD`, as `--help` asks.
+    #[test]
+    fn a_job_at_any_depth_runs_where_the_process_tree_is_hidden() {
+        let sandbox = format!("sandbox-exec -p '{}' ", sandbox_profile("(deny process-info-pidinfo)"));
+        run_chains((0..24).map(|n| {
+            let mut starts = [n / 4 % 2, n / 2 % 2, n % 2].map(|clear| CLEARS[clear].to_owned());
+            starts[n / 8].push_str(&sandbox);
+            starts
+        }));
     }
 
     #[test]

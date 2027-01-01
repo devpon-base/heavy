@@ -1,6 +1,6 @@
 //! Runs one job under its locks: starts it, forwards stop signals, keeps a short job to its limit, logs the run.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::ErrorKind;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
@@ -15,7 +15,7 @@ use crate::config::Config;
 use crate::journal::{self, Row};
 use crate::message::say;
 use crate::model::{
-    DirKey, HolderText, JobId, Lane, Nesting, Pid, Place, Plan, Request, ResourceName, SlotNeed, StartId,
+    DirKey, HeldBy, HolderText, JobId, Lane, Nesting, Pid, Place, Plan, Request, ResourceName, SlotNeed, StartId,
 };
 use crate::place::{self, HELD_ENV, Inherited, LENDER_ENV, RESOURCES_ENV};
 use crate::policy::SlotState;
@@ -54,7 +54,7 @@ pub fn run(context: &Context, request: &Request) -> i32 {
     let mut first = true;
     loop {
         let (slot, wait_for, may_wait) = match Plan::of(&request.needs, &nesting) {
-            Plan::Exec => return exec(context, request, nesting.place),
+            Plan::Exec => return exec(context, request, &nesting),
             Plan::Supervise { slot, wait_for, may_wait } => (slot, wait_for, may_wait),
         };
         if first
@@ -88,18 +88,26 @@ pub fn run(context: &Context, request: &Request) -> i32 {
 }
 
 /// Replaces this process with the command: it runs in the slot of the job around it.
-fn exec(context: &Context, request: &Request, place: Place) -> i32 {
+fn exec(context: &Context, request: &Request, nesting: &Nesting) -> i32 {
     let mut command = Command::new(&request.argv[0]);
-    name_shared_slot(&mut command, context, place);
+    name_shared_slot(&mut command, context, nesting.place);
+    name_resources(&mut command, &nesting.ancestors_hold.held);
     let error = command.args(&request.argv[1..]).exec();
     cannot_start(request, &error)
 }
 
 /// Tells a job in the slot of another which job that is. Its caller may have cleared the env.
 fn name_shared_slot(command: &mut Command, context: &Context, place: Place) {
-    let Place::Shares { holder } = place else { return };
-    if let Some((held, lender)) = place::shared_slot_env(context.store, &context.inherited, holder) {
+    let Place::Shares(slot) = place else { return };
+    if let Some((held, lender)) = place::shared_slot_env(context.store, slot) {
         command.env(HELD_ENV, held).env(LENDER_ENV, lender);
+    }
+}
+
+/// Tells a job which resources it and the jobs around it hold. None means that nobody looked, so the env stays.
+fn name_resources(command: &mut Command, held: &BTreeMap<ResourceName, HeldBy>) {
+    if !held.is_empty() {
+        command.env(RESOURCES_ENV, place::resources_env(held));
     }
 }
 
@@ -190,12 +198,10 @@ impl Job<'_> {
         } else {
             name_shared_slot(&mut command, self.context, self.nesting.place);
         }
-        if !self.wait_for.is_empty() {
-            command.env(
-                RESOURCES_ENV,
-                place::resources_env(&self.nesting.ancestors_hold, self.wait_for, StartId(start_ns)),
-            );
-        }
+        let this_heavy = HeldBy { pid: me, start: Some(StartId(start_ns)) };
+        let mut resources = self.nesting.ancestors_hold.held.clone();
+        resources.extend(self.wait_for.iter().map(|name| (name.clone(), this_heavy)));
+        name_resources(&mut command, &resources);
         sys::forward_stop_signals();
         // The locks are close-on-exec, so a server the job leaves running cannot hold the slot after the job ends.
         let child = match command.spawn() {
@@ -230,7 +236,7 @@ impl Job<'_> {
         let ran = started.elapsed();
         let slot = match (&held.grant, self.nesting.place) {
             (Some(grant), _) => grant.slot.0,
-            (None, Place::Shares { holder }) => holder.slot.0,
+            (None, Place::Shares(slot)) => slot.index.0,
             (None, _) => 0,
         };
         let rank = held.grant.as_ref().and_then(|grant| grant.rank);
