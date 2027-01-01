@@ -2,7 +2,7 @@
 
 use std::fs;
 
-use super::Process;
+use super::{Counters, Process};
 use crate::model::Pid;
 
 /// `ru_maxrss` is in kilobytes here.
@@ -33,4 +33,21 @@ pub fn free_memory_percent() -> Option<f64> {
     };
     let total = kilobytes("MemTotal:")?;
     (total > 0.0).then_some(100.0 * kilobytes("MemAvailable:")? / total)
+}
+
+pub fn counters() -> Option<Counters> {
+    let stat = fs::read_to_string("/proc/stat").ok()?;
+    // The first line sums the cores: user, nice, system, idle, iowait, irq, softirq, steal, then guest time
+    // that user and nice already hold.
+    let ticks: Vec<u64> =
+        stat.lines().next()?.strip_prefix("cpu ")?.split(' ').filter_map(|ticks| ticks.parse().ok()).collect();
+    let vmstat = fs::read_to_string("/proc/vmstat").ok()?;
+    let swap_ins: u64 = vmstat.lines().find_map(|line| line.strip_prefix("pswpin ")?.parse().ok())?;
+    // SAFETY: `sysconf` takes a plain number.
+    let page_bytes = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()?;
+    Some(Counters {
+        idle_ticks: ticks.get(3)? + ticks.get(4)?,
+        all_ticks: ticks.iter().take(8).sum(),
+        swap_in_bytes: swap_ins * page_bytes,
+    })
 }

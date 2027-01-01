@@ -2,7 +2,7 @@
 
 use std::sync::OnceLock;
 
-use super::Process;
+use super::{Counters, Process};
 use crate::model::Pid;
 
 /// `ru_maxrss` is in bytes here.
@@ -11,14 +11,33 @@ pub const MAXRSS_UNITS_PER_MB: f64 = 1_048_576.0;
 // Unlike the full `proc_bsdinfo`, the short one is readable for root's processes too.
 const PROC_PIDT_SHORTBSDINFO: i32 = 13;
 const SSTOP: u32 = 4;
+const HOST_CPU_LOAD_INFO: i32 = 3;
 const HOST_VM_INFO64: i32 = 4;
 const HOST_VM_INFO64_COUNT: u32 = 38;
+/// Where `swapins`, a 64-bit count of pages, starts in `struct vm_statistics64`, in 32-bit words.
+const SWAPINS_WORD: usize = 28;
 
 unsafe extern "C" {
     fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, buffer: *mut libc::c_void, size: i32) -> i32;
     fn proc_listallpids(buffer: *mut libc::c_void, size: i32) -> i32;
     fn mach_host_self() -> u32;
+    fn host_statistics(host: u32, flavor: i32, info: *mut u32, count: *mut u32) -> i32;
     fn host_statistics64(host: u32, flavor: i32, info: *mut u32, count: *mut u32) -> i32;
+}
+
+/// The host port is asked for once, because each call adds a reference to it.
+fn host() -> u32 {
+    static HOST: OnceLock<u32> = OnceLock::new();
+    // SAFETY: the call takes no arguments and returns a port name.
+    *HOST.get_or_init(|| unsafe { mach_host_self() })
+}
+
+/// `struct vm_statistics64` as 32-bit words.
+fn vm_statistics() -> Option<[u32; 64]> {
+    let mut words = [0u32; 64];
+    let mut count = HOST_VM_INFO64_COUNT;
+    // SAFETY: the buffer is larger than the `count` words the kernel may write.
+    (unsafe { host_statistics64(host(), HOST_VM_INFO64, words.as_mut_ptr(), &mut count) } == 0).then_some(words)
 }
 
 /// What the kernel says of `pid`, or `None` when it is gone or a sandbox hides it.
@@ -46,19 +65,28 @@ pub fn all_pids() -> Vec<Pid> {
 /// Free, active and inactive pages as a percentage of memory: what `kern.memorystatus_level` reports, read
 /// from the counters behind it, because some sandboxes deny that sysctl.
 pub fn free_memory_percent() -> Option<f64> {
-    static HOST: OnceLock<u32> = OnceLock::new();
-    // struct vm_statistics64 starts with the free, active and inactive page counts.
-    let mut counters = [0u32; 64];
-    let mut count = HOST_VM_INFO64_COUNT;
-    // SAFETY: the buffer is larger than the `count` words the kernel may write. The host port is asked for
-    // once, because each call adds a reference to it.
-    let pages = unsafe {
-        let host = *HOST.get_or_init(|| mach_host_self());
-        if host_statistics64(host, HOST_VM_INFO64, counters.as_mut_ptr(), &mut count) != 0 {
-            return None;
-        }
-        libc::sysconf(libc::_SC_PHYS_PAGES)
-    };
-    let available: u64 = counters[..3].iter().map(|pages| u64::from(*pages)).sum();
+    // The structure starts with the free, active and inactive page counts.
+    let available: u64 = vm_statistics()?[..3].iter().map(|pages| u64::from(*pages)).sum();
+    // SAFETY: `sysconf` takes a plain number.
+    let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
     (pages > 0).then_some(100.0 * available as f64 / pages as f64)
+}
+
+pub fn counters() -> Option<Counters> {
+    // User, system, idle and nice ticks, summed over the cores.
+    let mut ticks = [0u32; 4];
+    let mut count = ticks.len() as u32;
+    // SAFETY: the buffer holds the `count` words the kernel may write.
+    if unsafe { host_statistics(host(), HOST_CPU_LOAD_INFO, ticks.as_mut_ptr(), &mut count) } != 0 {
+        return None;
+    }
+    let vm = vm_statistics()?;
+    let swap_ins = u64::from(vm[SWAPINS_WORD]) | (u64::from(vm[SWAPINS_WORD + 1]) << 32);
+    // SAFETY: `sysconf` takes a plain number.
+    let page_bytes = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()?;
+    Some(Counters {
+        idle_ticks: u64::from(ticks[2]),
+        all_ticks: ticks.iter().map(|ticks| u64::from(*ticks)).sum(),
+        swap_in_bytes: swap_ins * page_bytes,
+    })
 }

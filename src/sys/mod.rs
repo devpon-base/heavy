@@ -65,6 +65,20 @@ pub fn load1() -> Option<f64> {
     (unsafe { libc::getloadavg(loads.as_mut_ptr(), 1) } == 1).then_some(loads[0])
 }
 
+/// Totals since boot that only grow. Two readings some time apart give the idle share of the cores and the
+/// rate of swap-ins over that time.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Counters {
+    pub idle_ticks: u64,
+    pub all_ticks: u64,
+    pub swap_in_bytes: u64,
+}
+
+/// The counters now, or `None` where a sandbox denies them.
+pub fn counters() -> Option<Counters> {
+    os::counters()
+}
+
 pub fn cores() -> u32 {
     std::thread::available_parallelism().map_or(1, |cores| cores.get() as u32)
 }
