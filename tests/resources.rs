@@ -136,10 +136,24 @@ fn a_short_job_over_its_limit_waits_for_its_resource_again() {
 }
 
 #[cfg(target_os = "macos")]
-#[test]
-fn a_nested_job_runs_with_the_resource_around_it_where_a_sandbox_hides_the_process_tree() {
-    let limiter = Limiter::new(4);
-    let script = "env -u HEAVY_HELD -u HEAVY_LENDER heavy --resource license sh -c 'exit 7'; exit $?";
-    let words = ["--resource", "license", "sh", "-c", script];
-    limiter.sandboxed("(deny process-info-pidinfo)", &words).expect_exit(7);
+mod in_a_sandbox {
+    use super::*;
+
+    const HIDE_THE_PROCESS_TREE: &str = "(deny process-info-pidinfo)";
+
+    #[test]
+    fn a_nested_job_runs_with_the_resource_around_it_where_the_process_tree_is_hidden() {
+        let limiter = Limiter::new(4);
+        let script = "env -u HEAVY_HELD -u HEAVY_LENDER heavy --resource license sh -c 'exit 7'; exit $?";
+        let words = ["--resource", "license", "sh", "-c", script];
+        limiter.sandboxed(HIDE_THE_PROCESS_TREE, &words).expect_exit(7);
+    }
+
+    #[test]
+    fn a_job_in_a_sandbox_runs_with_the_resource_of_the_job_around_the_sandbox() {
+        let limiter = Limiter::new(4);
+        let script = r#"sandbox-exec -p "$PROFILE" heavy --resource license sh -c 'exit 7'; exit $?"#;
+        let profile = common::sandbox_profile(HIDE_THE_PROCESS_TREE);
+        licensed(&limiter, script).env("PROFILE", profile).expect_exit(7);
+    }
 }
