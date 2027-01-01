@@ -75,7 +75,7 @@ class Histories(unittest.TestCase):
 
 class Benchmark(unittest.TestCase):
     def test_mix_histogram_and_chains(self):
-        args = SimpleNamespace(agents=40, jobs=25, scale=.01, busy_agents=40, mib=650, rate=1000)
+        args = SimpleNamespace(agents=40, jobs=25, scale=.01, cpu_share=.6, busy_agents=40, mib=650, rate=1000)
         plan = mix.plan(args, random.Random(8))
         self.assertEqual(plan, mix.plan(args, random.Random(8)))
         jobs = [j for chain in plan for j in chain]

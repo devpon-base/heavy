@@ -160,8 +160,10 @@ can learn from prior completions and change the actual lane.
 Each agent waits for exit before thinking for a uniform 2 to 25 seconds.
 `--scale` multiplies both service and think time. At 0.01 a 3000-second
 job targets 30 seconds. One CPU calibration per invocation sets a fixed
-iteration count for each busy job. It alternates counted work targeting
-0.6 core with sleep for 40% of service time. Contention slows the work.
+iteration count for each busy job. It alternates counted work with sleep so
+that a job uses `--cpu-share` of a core on average, 0.6 by default. To model
+a machine with more cores than the guest, scale the share down: 0.6 core of
+18 is the same part of the machine as 0.13 of 4. Contention slows the work.
 Memory allocation, process startup, polling and limiter thresholds stay
 at real speed. Increase `--timeout` from 110 seconds when a request can
 spend longer waiting and running. All arms get the same chains, including

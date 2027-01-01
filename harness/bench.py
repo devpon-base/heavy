@@ -299,6 +299,9 @@ def setup_mix(args, parser, memory, cpu):
         parser.error("mix needs 12 to 40 agents")
     if not 0 < args.scale <= 1:
         parser.error("--scale must be greater than zero and at most one")
+    args.cpu_share = .6 if args.cpu_share is None else args.cpu_share
+    if not 0 < args.cpu_share <= 1:
+        parser.error("--cpu-share must be greater than zero and at most one")
     args.busy_agents = args.busy_agents or args.agents
     if args.busy_agents > args.agents:
         parser.error("--busy-agents cannot exceed --agents")
@@ -327,6 +330,7 @@ def main():
     parser.add_argument("--iterations", type=positive, default=4_000_000)
     parser.add_argument("--mib", type=positive)
     parser.add_argument("--scale", type=float, help="mix service and think time multiplier (default 0.01)")
+    parser.add_argument("--cpu-share", type=float, help="cores a busy mix job uses on average (default 0.6)")
     parser.add_argument("--busy-agents", type=positive, help="mix smoke run, remaining agents only sleep")
     parser.add_argument("--pressure-mib", type=int, help="outside memory held during the middle half of mix")
     parser.add_argument("--passes", type=positive, default=32)
@@ -344,8 +348,8 @@ def main():
         args.scale = .01 if args.scale is None else args.scale
         args.pressure_mib = args.pressure_mib or 0
         setup_mix(args, parser, cap, cpu)
-    elif any(v is not None for v in (args.scale, args.busy_agents, args.pressure_mib)):
-        parser.error("--scale, --busy-agents and --pressure-mib require mix")
+    elif any(v is not None for v in (args.scale, args.cpu_share, args.busy_agents, args.pressure_mib)):
+        parser.error("--scale, --cpu-share, --busy-agents and --pressure-mib require mix")
     elif args.agents > 4:
         parser.error("at most 4 agents outside mix")
     if args.scenario == "memory" and not (cap or args.force):

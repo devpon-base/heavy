@@ -49,11 +49,12 @@ def plan(args, rng):
             short, duration = durations[index]
             seconds = duration * args.scale
             busy = agent < args.busy_agents
-            n = round(.6 * seconds * args.rate) if busy else 0
+            n = round(args.cpu_share * seconds * args.rate) if busy else 0
             mib = args.mib if busy else 0
             checksum = n * (n - 1) * (2 * n - 1) // 6 + mib * 256
             chain.append(dict(short=short, command="unit" if duration <= 60 else "suite",
-                              directory=directory, seconds=seconds, iterations=n, mib=mib,
+                              directory=directory, seconds=seconds, cpu_share=args.cpu_share,
+                              iterations=n, mib=mib,
                               think=rng.uniform(2, 25) * args.scale, expected=str(checksum),
                               expected_code=int(index in failures)))
         chains.append(chain)
@@ -71,14 +72,14 @@ def prepare(root, plan):
 
 
 def command(env, job, result):
-    data = dict(seconds=job["seconds"], n=job["iterations"], mib=job["mib"],
+    data = dict(seconds=job["seconds"], cpu_share=job["cpu_share"], n=job["iterations"], mib=job["mib"],
                 code=job["expected_code"], path=str(result))
     env = dict(env, BENCH_JOB=json.dumps(data), BENCH_AGENT=str(job["agent"]),
                BENCH_PYTHON=sys.executable, BENCH_SCRIPT=str(Path(__file__).resolve()))
     return ["./pytest", job["command"]], env
 
 
-def work(seconds, n, mib, code, path):
+def work(seconds, cpu_share, n, mib, code, path):
     data = bytearray(mib * 2**20)
     data[::4096] = b"\1" * (mib * 256)
     result = 0
@@ -86,7 +87,7 @@ def work(seconds, n, mib, code, path):
         pulses = math.ceil(seconds / .05)
         for i in range(pulses):
             result += squares(i * n // pulses, (i + 1) * n // pulses)
-            time.sleep(.4 * seconds / pulses)
+            time.sleep((1 - cpu_share) * seconds / pulses)
     else:
         time.sleep(seconds)
     with open(path, "a") as output:
