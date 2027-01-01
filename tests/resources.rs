@@ -1,0 +1,145 @@
+//! Named resources: one job at a time may use each, in either lane.
+
+mod common;
+
+use common::{HOLD, Launch, Limiter, says};
+
+/// A job that needs the resource `license`.
+fn licensed(limiter: &Limiter, script: &str) -> Launch {
+    limiter.heavy(&["--resource", "license", "sh", "-c", script])
+}
+
+fn short_and_licensed(limiter: &Limiter, script: &str) -> Launch {
+    limiter.heavy(&["--short", "--resource", "license", "sh", "-c", script])
+}
+
+#[test]
+fn one_job_at_a_time_uses_a_resource_and_its_waiters_do_not_hold_up_the_queue() {
+    let config = "overload = { hold_seconds = 0 }\n[resource.license]\nmatch = [\"-license-server\"]\n";
+    let limiter = Limiter::new(4).configured(config);
+    let script = |name: &str| format!("{}; {}", says(&format!("{name}+")), says(&format!("{name}-")));
+    let mut a = licensed(&limiter, &format!("{}; {HOLD}; {}", says("a+"), says("a-"))).hold();
+    // A flag that the configuration names marks a job as well as the option does, in any case.
+    let b = limiter.queue("license", limiter.sh(&script("b")).arg("editor").arg("-License-Server"));
+    limiter.tool("build", &format!("#!/bin/sh\n# heavy: resource=license\n{}\n", script("c")));
+    let c = limiter.queue("license", limiter.heavy(&["build"]));
+    limiter.sh(&says("other")).expect_exit(0);
+    a.release();
+    [a, b, c].iter().for_each(|job| job.expect_exit(0));
+    assert_eq!(limiter.trace(), ["a+", "other", "a-", "b+", "b-", "c+", "c-"]);
+}
+
+#[test]
+fn a_job_that_waited_for_a_resource_keeps_its_place_among_the_normal_jobs() {
+    let limiter = Limiter::new(2);
+    let mut holder = licensed(&limiter, HOLD).hold();
+    let keeps_its_slot = |name: &str| format!("{}; cat", says(name));
+    let mut waited = limiter.queue("license", licensed(&limiter, &keeps_its_slot("waited")).until_released());
+    let mut later = ["first", "second", "third"]
+        .map(|name| limiter.queue("normal", limiter.sh(&keeps_its_slot(name)).until_released()));
+    holder.release();
+    common::wait_until("the next job", || !limiter.trace().is_empty());
+    // The first of the others can take the slot before the older job has seen that the resource is free.
+    if limiter.trace() == ["first"] {
+        limiter.wait_for_waiting("normal", 3);
+        later[0].release();
+        limiter.wait_for_trace(&["first", "waited"]);
+    }
+    assert_eq!(limiter.trace().last().unwrap(), "waited");
+    waited.release();
+    later.iter_mut().for_each(|job| job.release());
+    later.iter().for_each(|job| job.expect_exit(0));
+}
+
+#[test]
+fn a_killed_user_of_a_resource_or_a_killed_waiter_gives_its_turn_up() {
+    let limiter = Limiter::new(4);
+    let holder = licensed(&limiter, HOLD).hold();
+    let waiter = limiter.queue("license", licensed(&limiter, "true"));
+    for job in [&waiter, &holder] {
+        job.signal(libc::SIGKILL);
+        job.expect_exit(128 + libc::SIGKILL);
+    }
+    licensed(&limiter, "exit 7").expect_exit(7);
+}
+
+#[test]
+fn a_nested_job_runs_with_the_resource_of_the_job_around_it() {
+    for nested in ["heavy", "env -u HEAVY_HELD -u HEAVY_LENDER heavy"] {
+        let limiter = Limiter::new(4);
+        let script = format!("{nested} --resource license sh -c 'exit 7'; exit $?");
+        licensed(&limiter, &script).expect_exit(7);
+    }
+}
+
+#[test]
+fn a_suspended_waiter_lets_the_next_user_go_and_still_gets_its_turn() {
+    let limiter = Limiter::new(2);
+    let mut holder = limiter.hold();
+    let suspended = limiter.queue("license", licensed(&limiter, &says("suspended")));
+    limiter.wait_for_waiting("normal", 1);
+    suspended.signal(libc::SIGSTOP);
+    let next = licensed(&limiter, &format!("{}; cat; {}", says("next"), says("ended"))).until_released();
+    let mut next = limiter.queue("license", next);
+    holder.release();
+    limiter.wait_for_trace(&["next"]);
+    suspended.signal(libc::SIGCONT);
+    // It leaves the line of the slot while the resource is busy, so that it does not hold up this one.
+    limiter.wait_for_waiting("normal", 0);
+    let other = limiter.queue("normal", limiter.heavy(&["true"]));
+    next.release();
+    [next, suspended, other].iter().for_each(|job| job.expect_exit(0));
+    assert_eq!(limiter.trace(), ["next", "ended", "suspended"]);
+}
+
+#[test]
+fn a_waiter_gets_its_turn_after_another_one_deletes_the_ticket_it_gave_back() {
+    let limiter = Limiter::new(2);
+    let mut holder = limiter.hold();
+    let older = limiter.queue("license", licensed(&limiter, "true"));
+    limiter.wait_for_waiting("normal", 1);
+    older.signal(libc::SIGSTOP);
+    let waiter = limiter.queue("normal", licensed(&limiter, "exit 7"));
+    let its_ticket =
+        || limiter.tickets("normal").into_iter().find(|name| name.ends_with(&format!("-{}", waiter.pid())));
+    let given_back = its_ticket().unwrap();
+    older.signal(libc::SIGCONT);
+    common::wait_until("the waiter to let the older one go", || its_ticket().is_none());
+    older.signal(libc::SIGKILL);
+    common::wait_until("the waiter to queue again", || its_ticket().is_some());
+    // What a waiter that judged the old ticket before this, and was slow, does only now.
+    let _ = std::fs::remove_file(limiter.directory().join("queue").join(given_back));
+    holder.release();
+    waiter.expect_exit(7);
+}
+
+#[test]
+fn a_short_job_waits_for_a_resource_that_a_normal_job_uses() {
+    let limiter = Limiter::new(4);
+    let mut holder = licensed(&limiter, &format!("{HOLD}; {}", says("holder"))).hold();
+    let short = limiter.queue("license", short_and_licensed(&limiter, &format!("{}; exit 7", says("short"))));
+    holder.release();
+    short.expect_exit(7);
+    assert_eq!(limiter.trace(), ["holder", "short"]);
+}
+
+#[test]
+fn a_short_job_over_its_limit_waits_for_its_resource_again() {
+    let limiter = Limiter::new(4).short_limit("1");
+    let mut holder = licensed(&limiter, HOLD).hold();
+    let script = r#"echo short >> "$TRACE"; [ -e "$ROOT/again" ] || { touch "$ROOT/again"; sleep 120; }"#;
+    let short = limiter.queue("license", short_and_licensed(&limiter, script));
+    let normal = limiter.queue("license", licensed(&limiter, &says("normal")));
+    holder.release();
+    [short, normal].iter().for_each(|job| job.expect_exit(0));
+    assert_eq!(limiter.trace(), ["short", "normal", "short"]);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_nested_job_runs_with_the_resource_around_it_where_a_sandbox_hides_the_process_tree() {
+    let limiter = Limiter::new(4);
+    let script = "env -u HEAVY_HELD -u HEAVY_LENDER heavy --resource license sh -c 'exit 7'; exit $?";
+    let words = ["--resource", "license", "sh", "-c", script];
+    limiter.sandboxed("(deny process-info-pidinfo)", &words).expect_exit(7);
+}
