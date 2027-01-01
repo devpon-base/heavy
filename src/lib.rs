@@ -5,6 +5,7 @@ pub mod classify;
 pub mod config;
 pub mod journal;
 pub mod model;
+pub mod place;
 pub mod policy;
 pub mod store;
 pub mod sys;
