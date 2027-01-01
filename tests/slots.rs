@@ -2,6 +2,9 @@
 
 mod common;
 
+use std::fs::{File, Permissions};
+use std::os::unix::fs::PermissionsExt;
+
 use common::{HOLD, Job, Limiter, says, since_epoch};
 use heavy::model::{DirKey, TicketName};
 
@@ -25,6 +28,17 @@ fn assert_running_at_once(limiter: &Limiter, flags: &[&str], lane: &str, jobs: u
     limiter.wait_for_waiting(lane, jobs - at_once);
     limiter.wait_for_trace(&vec!["x"; at_once]);
     limiter.assert_trace_stays(&vec!["x"; at_once]);
+}
+
+fn now_ns() -> u64 {
+    since_epoch().as_nanos() as u64
+}
+
+/// A ticket of this process, which waits until the result is dropped and never takes a slot.
+fn wait_in_line(limiter: &Limiter, queue: &str, arrived_ns: u64, directory: Option<&str>) -> File {
+    let dir = directory.map(|name| DirKey::of(name.as_bytes()));
+    let ticket = TicketName { arrived_ns, dir, pid: std::process::id() };
+    limiter.lock_file(&format!("{queue}/{ticket}"), "None")
 }
 
 #[test]
@@ -113,8 +127,13 @@ fn the_extra_slot_goes_to_a_short_job_before_an_older_normal_one() {
     let _short_slot = limiter.short(HOLD).hold();
     let mut extra_slot = limiter.hold();
     let normal = limiter.queue("normal", limiter.sh(&says("normal")));
+    // This process stands in for a short job that is slow to take the free slot.
+    let slow_short_job = wait_in_line(&limiter, "queue-short", now_ns(), None);
     let short = limiter.queue("short", limiter.short(&says("short")));
     extra_slot.release();
+    extra_slot.expect_exit(0);
+    limiter.assert_trace_stays(&[]);
+    drop(slow_short_job);
     [normal, short].iter().for_each(|job| job.expect_exit(0));
     assert_eq!(limiter.trace(), ["short", "normal"]);
 }
@@ -186,10 +205,7 @@ fn a_job_that_waited_four_hours_goes_before_a_directory_that_used_less() {
     limiter.log_job("normal", "big", 900.0, 0.0);
     let mut holder = limiter.hold();
     let small = limiter.queue("normal", limiter.sh(&says("small")).in_directory("small"));
-    // This process stands in for the old waiter: it holds the ticket, and never takes the slot.
-    let arrived_ns = since_epoch().as_nanos() as u64 - 14_500 * 1_000_000_000;
-    let ticket = TicketName { arrived_ns, dir: Some(DirKey::of(b"big")), pid: std::process::id() };
-    let old_waiter = limiter.lock_file(&format!("queue/{ticket}"), "None");
+    let old_waiter = wait_in_line(&limiter, "queue", now_ns() - 14_500 * 1_000_000_000, Some("big"));
     holder.release();
     holder.expect_exit(0);
     limiter.assert_trace_stays(&[]);
@@ -204,9 +220,7 @@ fn a_waiter_that_goes_by_arrival_only_leaves_no_slot_unused() {
     let mut holder = limiter.hold();
     let a = limiter.queue("normal", limiter.sh(&says("a")).in_directory("a"));
     // The first version of heavy named no directory in a ticket.
-    let arrived_ns = since_epoch().as_nanos() as u64;
-    let ticket = TicketName { arrived_ns, dir: None, pid: std::process::id() };
-    let _by_arrival = limiter.lock_file(&format!("queue/{ticket}"), "None");
+    let _by_arrival = wait_in_line(&limiter, "queue", now_ns(), None);
     let b = limiter.queue("normal", limiter.sh(&says("b")).in_directory("b"));
     holder.release();
     [a, b].iter().for_each(|job| job.expect_exit(0));
@@ -233,8 +247,6 @@ fn a_first_waiter_that_cannot_use_the_free_slot_does_not_hold_up_the_rest() {
 
 #[test]
 fn an_odd_log_line_or_an_unreadable_ticket_loses_no_job() {
-    use std::os::unix::fs::PermissionsExt;
-
     let limiter = Limiter::new(2);
     for line in [
         r#"{"at": 4e9, "lane": "normal", "dir": null, "ran": 900, "slot": 0}"#,
@@ -250,9 +262,8 @@ fn an_odd_log_line_or_an_unreadable_ticket_loses_no_job() {
     }
     let mut holder = limiter.hold();
     let jobs = ["a", "b"].map(|name| limiter.queue("normal", limiter.heavy(&["true"]).in_directory(name)));
-    let ticket = TicketName { arrived_ns: since_epoch().as_nanos() as u64, dir: None, pid: std::process::id() };
-    let unreadable = limiter.lock_file(&format!("queue/{ticket}"), "None");
-    unreadable.set_permissions(std::fs::Permissions::from_mode(0o000)).unwrap();
+    let unreadable = wait_in_line(&limiter, "queue", now_ns(), None);
+    unreadable.set_permissions(Permissions::from_mode(0o000)).unwrap();
     holder.release();
     jobs.iter().for_each(|job| job.expect_exit(0));
 }
