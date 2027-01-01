@@ -58,6 +58,22 @@ fn a_short_job_over_its_limit_is_stopped_and_runs_again_as_a_normal_one() {
 }
 
 #[test]
+fn a_short_job_over_its_limit_does_not_start_again_beside_a_worker_its_cleanup_started() {
+    let limiter = Limiter::new(2).short_limit("1");
+    let script = r#"
+        [ -e "$ROOT/again" ] && exit 0
+        touch "$ROOT/again"
+        trap 'sleep 120 & exit 0' TERM
+        sleep 120 & wait"#;
+    let mut job = limiter.short(script).with_piped_stdout().start();
+    match job.exit_code() {
+        0 => job.wait_until_none_is_left(),
+        // heavy could not tell whether all of the first start is gone, and says so.
+        code => assert_eq!(code, 124, "{}", job.stderr()),
+    }
+}
+
+#[test]
 fn a_short_job_that_was_told_to_stop_does_not_start_again() {
     let limiter = Limiter::new(2);
     let job = limiter.short(&format!("{}; sleep 120", says("start"))).start();
