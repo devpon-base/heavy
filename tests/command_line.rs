@@ -39,6 +39,17 @@ fn an_invalid_configuration_file_is_reported_and_loses_no_job() {
 }
 
 #[test]
+fn a_misspelled_key_does_not_take_the_limit_beside_it_away() {
+    let config = "slots = 1\nshrot_seconds = 5\noverload = { hold_seconds = 0 }\n";
+    let limiter = Limiter::new(4).unset("HEAVY_SLOTS").configured(config);
+    let mut holder = limiter.hold();
+    let second = limiter.queue("normal", limiter.heavy(&["true"]));
+    assert!(second.stderr().contains("shrot_seconds is not a known key"), "{}", second.stderr());
+    holder.release();
+    second.expect_exit(0);
+}
+
+#[test]
 fn an_argument_that_is_not_text_reaches_the_job() {
     let limiter = Limiter::new(1);
     let job = limiter.sh(r#"printf %s "$1""#).arg("sh").arg(OsStr::from_bytes(b"bad-\xff")).expect_exit(0);

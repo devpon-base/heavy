@@ -106,9 +106,15 @@ impl Limiter {
         self.set("HEAVY_SHORT_SECONDS", seconds)
     }
 
-    pub fn set(mut self, name: &'static str, value: &str) -> Self {
+    pub fn set(self, name: &'static str, value: &str) -> Self {
+        let mut limiter = self.unset(name);
+        limiter.settings.push((name, value.to_owned()));
+        limiter
+    }
+
+    /// Leaves the value to `config.toml`, which a variable of the env outranks.
+    pub fn unset(mut self, name: &'static str) -> Self {
         self.settings.retain(|(set, _)| *set != name);
-        self.settings.push((name, value.to_owned()));
         self
     }
 
@@ -429,10 +435,16 @@ impl Job {
         self.end().is_none()
     }
 
+    /// Waits for the end of the command, and gives its exit code or 128 plus the signal that ended it.
+    #[track_caller]
+    pub fn exit_code(&self) -> i32 {
+        wait_until("a command to end", || !self.is_running());
+        self.end().unwrap()
+    }
+
     #[track_caller]
     pub fn expect_exit(&self, code: i32) {
-        wait_until("a command to end", || !self.is_running());
-        assert_eq!(self.end(), Some(code), "{}", self.stderr());
+        assert_eq!(self.exit_code(), code, "{}", self.stderr());
     }
 
     pub fn stdout_bytes(&self) -> Vec<u8> {
