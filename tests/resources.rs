@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{HOLD, Launch, Limiter, says};
+use common::{CONFIG, HOLD, Launch, Limiter, says};
 
 /// A job that needs the resource `license`.
 fn licensed(limiter: &Limiter, script: &str) -> Launch {
@@ -15,8 +15,8 @@ fn short_and_licensed(limiter: &Limiter, script: &str) -> Launch {
 
 #[test]
 fn one_job_at_a_time_uses_a_resource_and_its_waiters_do_not_hold_up_the_queue() {
-    let config = "overload = { hold_seconds = 0 }\n[resource.license]\nmatch = [\"-license-server\"]\n";
-    let limiter = Limiter::new(4).configured(config);
+    let config = format!("{CONFIG}[resource.license]\nmatch = [\"-license-server\"]\n");
+    let limiter = Limiter::new(4).configured(&config);
     let script = |name: &str| format!("{}; {}", says(&format!("{name}+")), says(&format!("{name}-")));
     let mut a = licensed(&limiter, &format!("{}; {HOLD}; {}", says("a+"), says("a-"))).hold();
     // A flag that the configuration names marks a job as well as the option does, in any case.
@@ -70,6 +70,30 @@ fn a_nested_job_runs_with_the_resource_of_the_job_around_it() {
         let script = format!("{nested} --resource license sh -c 'exit 7'; exit $?");
         licensed(&limiter, &script).expect_exit(7);
     }
+}
+
+#[test]
+fn nested_jobs_that_boot_one_at_a_time_let_the_jobs_around_them_overlap() {
+    let limiter = Limiter::new(3);
+    let outer = |name: &str| {
+        let boot = format!(
+            "{}; wait-for {name}-may-go-on; {}",
+            says(&format!("{name}-boots")),
+            says(&format!("{name}-is-up"))
+        );
+        limiter.sh(&format!("heavy --resource sim-boot sh -c '{boot}'; wait-for end"))
+    };
+    let a = outer("a").start();
+    limiter.wait_for_trace(&["a-boots"]);
+    let b = limiter.queue("sim-boot", outer("b"));
+    limiter.assert_trace_stays(&["a-boots"]);
+    limiter.touch("a-may-go-on");
+    limiter.wait_for_trace(&["a-boots", "a-is-up", "b-boots"]);
+    assert!(a.is_running(), "the boot is over, and the job around it goes on beside the next boot");
+    limiter.touch("b-may-go-on");
+    limiter.touch("end");
+    [a, b].iter().for_each(|job| job.expect_exit(0));
+    assert_eq!(limiter.trace(), ["a-boots", "a-is-up", "b-boots", "b-is-up"]);
 }
 
 #[test]
