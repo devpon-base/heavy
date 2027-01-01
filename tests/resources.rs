@@ -4,9 +4,13 @@ mod common;
 
 use common::{CONFIG, HOLD, Launch, Limiter, says};
 
+fn needs(limiter: &Limiter, resource: &str, script: &str) -> Launch {
+    limiter.heavy(&["--resource", resource, "sh", "-c", script])
+}
+
 /// A job that needs the resource `license`.
 fn licensed(limiter: &Limiter, script: &str) -> Launch {
-    limiter.heavy(&["--resource", "license", "sh", "-c", script])
+    needs(limiter, "license", script)
 }
 
 fn short_and_licensed(limiter: &Limiter, script: &str) -> Launch {
@@ -70,6 +74,50 @@ fn a_nested_job_runs_with_the_resource_of_the_job_around_it() {
         let script = format!("{nested} --resource license sh -c 'exit 7'; exit $?");
         licensed(&limiter, &script).expect_exit(7);
     }
+}
+
+#[test]
+fn a_nested_job_goes_before_an_older_one_that_waits_for_the_slot_around_it() {
+    let limiter = Limiter::new(1);
+    let nested = format!("heavy --resource gpu sh -c '{}; exit 7'; exit $?", says("nested"));
+    let mut outer = limiter.sh(&format!("{HOLD}; {nested}")).hold();
+    let older = limiter.queue("gpu", needs(&limiter, "gpu", &says("older")));
+    limiter.wait_for_waiting("normal", 1);
+    outer.release();
+    outer.expect_exit(7);
+    older.expect_exit(0);
+    assert_eq!(limiter.trace(), ["nested", "older"]);
+}
+
+#[test]
+fn a_nested_job_waits_for_a_second_resource_whose_name_sorts_after_the_first() {
+    let limiter = Limiter::new(4);
+    let mut holder = needs(&limiter, "b", &format!("{HOLD}; {}", says("holder"))).hold();
+    let script = format!("heavy --resource b sh -c '{}; exit 7'; exit $?", says("nested"));
+    let job = limiter.queue("b", needs(&limiter, "a", &script));
+    holder.release();
+    job.expect_exit(7);
+    assert_eq!(limiter.trace(), ["holder", "nested"]);
+}
+
+#[test]
+fn a_nested_job_is_refused_a_second_resource_whose_name_sorts_before_the_first() {
+    let limiter = Limiter::new(4);
+    let holder = needs(&limiter, "a", HOLD).hold();
+    // The job that holds `a` may itself wait for `b`.
+    let job = needs(&limiter, "b", &format!("heavy --resource a sh -c '{}'; exit $?", says("nested"))).expect_exit(125);
+    assert!(holder.is_running());
+    assert!(job.stderr().contains("could deadlock"), "{}", job.stderr());
+    assert!(limiter.trace().is_empty());
+}
+
+#[test]
+fn a_job_with_the_strictest_umask_gets_its_resource_in_an_empty_directory() {
+    let limiter = Limiter::new(2);
+    let empty = limiter.root.join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    let script = "umask 0777; exec heavy --resource gpu sh -c 'exit 7'";
+    limiter.command(&["sh", "-c", script]).env("HEAVY_DIR", empty).expect_exit(7);
 }
 
 #[test]
