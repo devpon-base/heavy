@@ -64,7 +64,17 @@ If your agent supports hooks that run before a command, deny a bare `go test` or
 
 ## Does it help?
 
-@@BENCH@@
+When the jobs together need more memory than the machine has, yes. When everything fits, it costs time.
+
+Twelve simulated agents on a virtual machine with 4 CPUs and 6 GiB of memory, 98% intervals, `heavy` against no limiter:
+
+| | Time until all work is done | 95% of the jobs end within |
+| --- | ---: | ---: |
+| Memory short, 4 runs | 22% to 53% less in three runs, no proven difference in one | 60% to 91% less |
+| Memory short in bursts, 2 runs | no proven difference, and the average job takes 13% to 80% longer | no proven difference |
+| Everything fits, 4 runs | 9% to 46% more | 60% to 137% more |
+
+`heavy` adds about 8 ms to the start of a job. When a job ends, the next one starts about 50 ms later. [Benchmarks](docs/benchmarks.md) has every run, the method and the limits.
 
 ## Documentation
 
