@@ -61,7 +61,7 @@ Nothing is stopped when the room goes away. The extra jobs run to their end and 
 
 The swap rule uses the rate, not the amount. Swap in use stays high for hours after the pressure ended, while pages being read back mean that programs are waiting for memory now.
 
-**Overload hold.** Off by default. With `overload.hold_seconds` set, a free base slot stays closed for that long when load or memory is far past the limits because of work outside `heavy`. The bound matters. An outside program that never stops must not stop the queue. It is off because it showed no gain in the two [benchmarks](benchmarks.md) that run short of memory: with a hold of 30 seconds the work ended no sooner, and the averages were slightly worse.
+**Overload hold.** Off by default. With `overload.hold_seconds` set, a free base slot stays closed for that long when load or memory is far past the limits because of work outside `heavy`. The bound matters. An outside program that never stops must not stop the queue. It is off because it showed no proven effect, good or bad, in the two [benchmarks](benchmarks.md) that run short of memory. Those benchmarks shorten the jobs and not the hold, so they say little about a hold during long builds. Turn it on if programs outside `heavy` overload your machine.
 
 ## Jobs inside jobs
 
@@ -73,7 +73,7 @@ Resources follow the same idea. A job takes its slot and every resource it needs
 
 ## Known limits
 
-- **Your processes are yours to stop.** INT, TERM, HUP, QUIT, USR1 and USR2 sent to `heavy` go to the job's own process, as in a shell. What that process leaves running in the background is no longer counted, and its slot is free.
+- **Your processes are yours to stop.** INT, TERM, HUP, QUIT, USR1 and USR2 sent to `heavy` go to the job's own process, as in a shell. When a signal ends the job, `heavy` ends by the same signal. A shell shows that as 128 plus its number, and a program that starts `heavy` sees the signal itself. What that process leaves running in the background is no longer counted, and its slot is free.
 - **A job can hide from its own stop.** A short job over its limit is stopped with everything it started. A process that the job starts while it is being stopped, in a process group of its own, can escape that and run beside the second start.
 - **A signal to the whole process group reaches the job twice.** The job gets its own and the one that `heavy` forwards. Linux says when a signal came from the terminal, so Ctrl+C arrives once there. macOS does not.
 - **Nested jobs pass the line of a resource.** A job that names a resource on the outermost `heavy` gets it only when the resource and a slot are free at the same moment. While nested jobs keep asking for the same resource, it can wait for as long as they do. Name a resource at the same level in every job that uses it.

@@ -11,7 +11,7 @@ The machine was a virtual machine with 4 CPUs, 6 GiB of memory and 4 GiB of swap
 | Arm | Meaning |
 | --- | --- |
 | none | no limiter: all twelve agents run at once |
-| fixed | the earlier Python version of `heavy`: three slots and one extra |
+| fixed | the earlier Python version of `heavy`: four slots and one extra |
 | heavy | this version with its defaults: four slots and up to four extra |
 
 A percentage below zero means that `heavy` was faster. An interval that contains zero proves no difference either way. These are all the runs that finished, including the ones that show nothing.
@@ -61,21 +61,21 @@ The time that 95% of the jobs stayed under, from asking to the end:
 | Fits, outside load, seed 13 \* | 3.0 s | 7.6 s | 6.3 s | +89% to +137% | -22% to -11% |
 | Fits, outside load, seed 34 | 3.0 s | 7.0 s | 6.5 s | +103% to +132% | -13% to -1% |
 
-\* An earlier build, with the overload hold at 30 seconds. The later runs have it off, as in the defaults. The final code was measured with seed 12 in the second run of that seed. The code between the builds changed how nested jobs share a slot, which these scenarios do not use.
+\* An earlier build, with the overload hold at 30 seconds. The later runs have it off, as in the defaults. The final code was measured in one run, the second one of seed 12. That run was added after seed 31 had proved nothing, to see whether the first result of seed 12 repeats. The code between the builds changed how nested jobs share a slot, which these scenarios do not use.
 
 The scenarios:
 
-- **Memory short**: jobs of 650 MiB, 7.8 GiB in all. Without a limiter the machine swaps.
+- **Memory short**: jobs of 650 MiB, 7.6 GiB in all. Without a limiter the machine swaps.
 - **Memory short in bursts**: jobs of 480 MiB, and something outside `heavy` holds 2 GiB for half of the run. That is 7.6 GiB at the peak and less before and after it.
 - **Everything fits**: jobs of 80 MiB and little CPU. All twelve fit, so every wait in a queue is a loss.
 - **Fits, outside load**: the same jobs, while something outside `heavy` holds 3.5 GiB for half of the run. It still fits.
 
 What to read from it:
 
-- **Memory short:** the work ended 22% to 53% sooner in three of four runs (the ends of the intervals). The fourth run, seed 31, proves no difference in total time. In all four, the slowest jobs took far less time: p95 fell by 60% or more.
+- **Memory short:** in two of three workloads the work ended 22% to 53% sooner (the ends of the intervals of seed 12, which ran twice, and seed 22). The third workload, seed 31, proves no difference in total time. Most of the gain comes from having a limit at all: the fixed version saved 13% to 47% in the same runs. In all four runs, the slowest jobs took far less time: p95 fell by 60% or more.
 - **Memory short in bursts:** no proven gain in total time, and the average job took longer.
 - **Everything fits:** `heavy` is slower, by 9% to 46% in total time, and the average job takes about three times as long. It cannot know that a job will stay small before it starts.
-- **Against the fixed version:** the average job took less time in nine of ten runs. For the total time, the whole interval is below zero in five of ten, once by less than half a percent.
+- **Against the fixed version:** the average job took less time in nine of ten runs. For the total time, the whole interval is below zero in five of ten, once by less than half a percent. Three of the five are the earlier build. With the shipped defaults it is two of seven, so count on shorter waits against the fixed version and not on a shorter day.
 
 So use `heavy` when your jobs can exhaust memory, which is where agents running test suites and builds end up. On a machine that is mostly idle, do not expect a gain. If your jobs are small, raise `slots`.
 
@@ -83,7 +83,7 @@ Limits of this experiment:
 
 - The runs are scaled down to 1.5% of the real job lengths, and the waits inside `heavy` are not. Its fixed delays, such as the 2 seconds before a second extra job, therefore weigh far more here than in daily use.
 - The machine has 4 CPUs. Machines with many cores, GPU work and disk-bound jobs were not measured.
-- The first attempt at the burst scenario asked for 10.4 GiB, more than memory and swap together. The system killed the benchmark, so it gave no result, and the sizes were lowered.
+- The first attempt at the burst scenario asked for 10.2 GiB, more than memory and swap together. The system killed the benchmark, so it gave no result, and the sizes were lowered.
 
 ## The cost of heavy itself
 
@@ -91,11 +91,11 @@ Measured on a busy 18-core Mac, 100 runs each, medians.
 
 | | Python version | heavy |
 | --- | ---: | ---: |
-| start a job when a slot is free | 64.7 ms | 8.3 ms |
-| start a nested job | 129.8 ms | 13.7 ms |
-| from the end of a job to the start of the next | 1010 ms | 51 ms |
-| memory of 100 waiting processes | 1424 MiB | 200 MiB |
-| CPU time of 100 waiting processes in 30 s | 0.6 s | 1.1 s |
+| start a job when a slot is free | 73.7 ms | 12.1 ms |
+| start a nested job | 124.8 ms | 15.1 ms |
+| from the end of a job to the start of the next | 1009 ms | 51 ms |
+| memory of 100 waiting processes | 1479 MiB | 192 MiB |
+| CPU time of 100 waiting processes in 30 s | 0.6 s | 1.2 s |
 
 The last row is worse: the next job in line looks 20 times a second, which is what makes the hand-off fast. It adds up to 4% of one core for 100 waiters.
 
