@@ -8,13 +8,20 @@ use crate::model::Pid;
 /// `ru_maxrss` is in kilobytes here.
 pub const MAXRSS_UNITS_PER_MB: f64 = 1024.0;
 
-/// What the kernel says of `pid`, or `None` when it is gone or hidden.
+/// What the kernel says of `pid`, or `None` when it is gone, hidden, or ended and not waited for yet.
 pub fn process(pid: Pid) -> Option<Process> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     // The command name sits in parentheses and can hold spaces and parentheses itself.
     let mut fields = stat.get(stat.rfind(')')? + 2..)?.split(' ');
     let state = fields.next()?;
-    Some(Process { parent: fields.next()?.parse().ok()?, is_suspended: state == "T" })
+    if state == "Z" || state == "X" {
+        return None;
+    }
+    Some(Process {
+        parent: fields.next()?.parse().ok()?,
+        group: fields.next()?.parse().ok()?,
+        is_suspended: state == "T",
+    })
 }
 
 /// Every pid this process can see.
@@ -46,7 +53,8 @@ pub fn counters() -> Option<Counters> {
     // SAFETY: `sysconf` takes a plain number.
     let page_bytes = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()?;
     Some(Counters {
-        idle_ticks: ticks.get(3)? + ticks.get(4)?,
+        // Time spent waiting for a disk is not room for one more job.
+        idle_ticks: *ticks.get(3)?,
         all_ticks: ticks.iter().take(8).sum(),
         swap_in_bytes: swap_ins * page_bytes,
     })

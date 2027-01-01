@@ -1,11 +1,13 @@
 //! Builds the `View` of one look, reading no more of the directory than the waiter's next decision needs.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::{Depth, LockState, Store};
+use crate::config::Policy;
 use crate::journal::UsageLog;
 use crate::model::{Lane, QueueId, ResourceName, SlotIndex, SlotNeed};
+use crate::policy::gate;
 use crate::policy::usage::{Span, seconds_per_directory};
 use crate::policy::{Machine, QueueView, ResourceView, SlotState, View, Waiter};
 use crate::sys;
@@ -15,6 +17,7 @@ const SHORTEST_RATE_TIME: Duration = Duration::from_secs(1);
 
 pub struct Observer<'a> {
     store: &'a Store,
+    policy: &'a Policy,
     started: Instant,
     log: UsageLog,
     /// Slots whose lock file this process cannot open for writing: it never tries them again.
@@ -60,9 +63,10 @@ pub fn epoch_seconds() -> f64 {
 }
 
 impl<'a> Observer<'a> {
-    pub fn new(store: &'a Store, measures_rates: bool) -> Self {
+    pub fn new(store: &'a Store, policy: &'a Policy, measures_rates: bool) -> Self {
         Self {
             store,
+            policy,
             started: Instant::now(),
             log: UsageLog::new(store.log_path()),
             denied: BTreeSet::new(),
@@ -87,17 +91,20 @@ impl<'a> Observer<'a> {
         }
     }
 
-    /// One look for `me`. Every ticket's owner is checked only while a slot is free, which is when a turn is
-    /// decided: with a hundred waiters, checking each ticket at each look would cost more than all else.
+    /// One look for `me`. Every ticket's owner is checked only while a slot is free that `me` may use, which is
+    /// when a turn is decided: with a hundred waiters, checking each ticket at each look would cost more than all else.
     pub fn view(&mut self, me: &Waiter) -> View {
-        let slots = self.slots();
+        let mut view = self.machine_view();
         let layout = self.store.layout;
         let depths = match me.slot {
             SlotNeed::Shared => None,
             SlotNeed::OwnOrLoan(_) => Some([Depth::Live; 2]),
             SlotNeed::Own => {
                 let goes_by_use = me.lane == Lane::Normal && layout.slots > 1;
-                let mine = match (goes_by_use, slots.contains(&SlotState::Free)) {
+                let is_free = |slot: SlotIndex| view.slots[usize::from(slot.0)] == SlotState::Free;
+                let may_start = layout.of(me.lane).into_iter().any(is_free)
+                    || (layout.extra().any(is_free) && gate::has_room(&view, self.policy));
+                let mine = match (goes_by_use, may_start) {
                     (true, true) => Depth::Live,
                     (true, false) => Depth::Names,
                     (false, _) => Depth::Head,
@@ -109,13 +116,17 @@ impl<'a> Observer<'a> {
                 ))
             }
         };
-        self.view_of(slots, depths, matches!(me.slot, SlotNeed::OwnOrLoan(_)), &me.wait_for)
+        self.add_queues(&mut view, depths, matches!(me.slot, SlotNeed::OwnOrLoan(_)));
+        view.resources = self.resources(&me.wait_for, Depth::Head);
+        view
     }
 
     /// One look at everything, as `--status` shows it.
     pub fn whole_view(&mut self, resources: &BTreeSet<ResourceName>) -> View {
-        let slots = self.slots();
-        self.view_of(slots, Some([Depth::Live; 2]), false, resources)
+        let mut view = self.machine_view();
+        self.add_queues(&mut view, Some([Depth::Live; 2]), false);
+        view.resources = self.resources(resources, Depth::Live);
+        view
     }
 
     fn slots(&self) -> Vec<SlotState> {
@@ -125,45 +136,11 @@ impl<'a> Observer<'a> {
         self.store.layout.all().map(state).collect()
     }
 
-    fn view_of(
-        &mut self,
-        slots: Vec<SlotState>,
-        depths: Option<[Depth; 2]>,
-        read_lenders: bool,
-        resources: &BTreeSet<ResourceName>,
-    ) -> View {
+    /// The slots and the readings, with no queue looked at yet.
+    fn machine_view(&mut self) -> View {
         let layout = self.store.layout;
-        let lanes = match depths {
-            None => [QueueView::Listed(Vec::new()), QueueView::Listed(Vec::new())],
-            Some([normal, short]) => {
-                let normal = self.store.queue_view(&QueueId::Lane(Lane::Normal), normal, read_lenders);
-                let short = match layout.queue_of(Lane::Short) {
-                    Lane::Normal => normal.clone(),
-                    Lane::Short => self.store.queue_view(&QueueId::Lane(Lane::Short), short, read_lenders),
-                };
-                [normal, short]
-            }
-        };
-        let resources = resources
-            .iter()
-            .map(|name| {
-                let held = self.store.lock_state(&self.store.resource_path(name)) != LockState::Free;
-                let queue = self.store.queue_view(&QueueId::Resource(name.clone()), Depth::Head, false);
-                (name.clone(), ResourceView { held, queue })
-            })
-            .collect();
+        let slots = self.slots();
         let now_epoch = epoch_seconds();
-        // With one directory in the queue, use cannot change whose turn it is, so the log stays unread.
-        let directories: HashSet<_> = lanes[0].tickets().iter().filter_map(|ticket| ticket.name.dir).collect();
-        let usage = (directories.len() > 1).then(|| {
-            let running = layout.normal().filter_map(|slot| match slots.get(usize::from(slot.0))? {
-                SlotState::Busy { job: Some(job), dir: Some(dir) } => {
-                    Some(Span { start: job.start?.0 as f64 / 1e9, end: now_epoch, dir: *dir, slot: i64::from(slot.0) })
-                }
-                _ => None,
-            });
-            seconds_per_directory(self.log.spans().iter().copied().chain(running).collect(), now_epoch)
-        });
         if let Some(rates) = &mut self.rates {
             rates.update();
         }
@@ -173,10 +150,64 @@ impl<'a> Observer<'a> {
             idle_share: self.rates.as_ref().and_then(|rates| rates.idle_share),
             swap_in_bytes: self.rates.as_ref().and_then(|rates| rates.swap_in_bytes),
         };
+        // An older version leaves no note of its start, so the text of each extra job counts too.
+        let starts: Vec<Option<f64>> = layout
+            .extra()
+            .filter_map(|slot| match &slots[usize::from(slot.0)] {
+                SlotState::Busy { job, .. } => Some(job.and_then(|job| job.start).map(|start| start.0 as f64 / 1e9)),
+                _ => None,
+            })
+            .collect();
         // Only a start beside another extra job looks at the time of the last one.
-        let an_extra_is_busy =
-            layout.extra().any(|slot| matches!(slots.get(usize::from(slot.0)), Some(SlotState::Busy { .. })));
-        let last_extra_start = if an_extra_is_busy { self.last_extra_start(now_epoch) } else { None };
-        View { now_epoch, now: self.started.elapsed(), slots, lanes, resources, usage, machine, last_extra_start }
+        let last_extra_start = if starts.is_empty() {
+            None
+        } else {
+            let named = starts.into_iter().flatten().filter(|start| *start <= now_epoch);
+            self.last_extra_start(now_epoch).into_iter().chain(named).max_by(f64::total_cmp)
+        };
+        View {
+            now_epoch,
+            now: self.started.elapsed(),
+            slots,
+            lanes: [QueueView::Listed(Vec::new()), QueueView::Listed(Vec::new())],
+            resources: BTreeMap::new(),
+            usage: None,
+            machine,
+            last_extra_start,
+        }
+    }
+
+    fn add_queues(&mut self, view: &mut View, depths: Option<[Depth; 2]>, read_lenders: bool) {
+        let Some([normal, short]) = depths else { return };
+        let layout = self.store.layout;
+        let normal = self.store.queue_view(&QueueId::Lane(Lane::Normal), normal, read_lenders);
+        let short = match layout.queue_of(Lane::Short) {
+            Lane::Normal => normal.clone(),
+            Lane::Short => self.store.queue_view(&QueueId::Lane(Lane::Short), short, read_lenders),
+        };
+        // With one directory in the queue, use cannot change whose turn it is, so the log stays unread.
+        let directories: HashSet<_> = normal.tickets().iter().filter_map(|ticket| ticket.name.dir).collect();
+        view.lanes = [normal, short];
+        let now_epoch = view.now_epoch;
+        view.usage = (directories.len() > 1).then(|| {
+            let running = layout.normal().filter_map(|slot| match view.slots.get(usize::from(slot.0))? {
+                SlotState::Busy { job: Some(job), dir: Some(dir) } => {
+                    Some(Span { start: job.start?.0 as f64 / 1e9, end: now_epoch, dir: *dir, slot: i64::from(slot.0) })
+                }
+                _ => None,
+            });
+            seconds_per_directory(self.log.spans().iter().copied().chain(running).collect(), now_epoch)
+        });
+    }
+
+    fn resources(&self, names: &BTreeSet<ResourceName>, depth: Depth) -> BTreeMap<ResourceName, ResourceView> {
+        names
+            .iter()
+            .map(|name| {
+                let held = self.store.lock_state(&self.store.resource_path(name)) != LockState::Free;
+                let queue = self.store.queue_view(&QueueId::Resource(name.clone()), depth, false);
+                (name.clone(), ResourceView { held, queue })
+            })
+            .collect()
     }
 }

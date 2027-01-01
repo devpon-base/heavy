@@ -1,6 +1,7 @@
 //! Runs one job under its locks: starts it, forwards stop signals, keeps a short job to its limit, logs the run.
 
 use std::collections::{BTreeSet, HashMap};
+use std::io::ErrorKind;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -22,6 +23,7 @@ use crate::store::{Store, epoch_seconds, write_holder};
 use crate::sys::{self, Exit};
 
 const STOP_GRACE: Duration = Duration::from_secs(10);
+const STOP_LOOK: Duration = Duration::from_millis(50);
 pub const CANNOT_START: i32 = 127;
 pub const CANNOT_QUEUE: i32 = 125;
 pub const CUT_FOR_GOOD: i32 = 124;
@@ -50,15 +52,15 @@ pub fn run(context: &Context, request: &Request) -> i32 {
         context.directory.map(|directory| classify::command_key(directory, &request.argv, context.files).to_string());
     let mut first = true;
     loop {
-        let (slot, wait_for, skipped) = match Plan::of(&request.needs, &nesting) {
+        let (slot, wait_for, may_wait, skipped) = match Plan::of(&request.needs, &nesting) {
             Plan::Exec { skipped } => {
-                warn_of_skipped(&skipped, &nesting);
+                warn_of_skipped(&skipped);
                 return exec(request);
             }
-            Plan::Supervise { slot, wait_for, skipped } => (slot, wait_for, skipped),
+            Plan::Supervise { slot, wait_for, may_wait, skipped } => (slot, wait_for, may_wait, skipped),
         };
         if first {
-            warn_of_skipped(&skipped, &nesting);
+            warn_of_skipped(&skipped);
             if lane == Lane::Normal
                 && slot != SlotNeed::Shared
                 && is_known_short(context, request, key.as_deref(), &nesting)
@@ -76,6 +78,7 @@ pub fn run(context: &Context, request: &Request) -> i32 {
             nesting: &nesting,
             slot,
             wait_for: &wait_for,
+            may_wait,
             skipped: &skipped,
         };
         match job.run_once() {
@@ -88,16 +91,11 @@ pub fn run(context: &Context, request: &Request) -> i32 {
     }
 }
 
-fn warn_of_skipped(skipped: &BTreeSet<ResourceName>, nesting: &Nesting) {
-    if skipped.is_empty() {
-        return;
+fn warn_of_skipped(skipped: &BTreeSet<ResourceName>) {
+    if !skipped.is_empty() {
+        let names = names(skipped).join(" and ");
+        say(&format!("not waiting for {names}: the job around this one may hold it, and an older heavy does not say"));
     }
-    let names = names(skipped).join(" and ");
-    let why = match nesting.place {
-        Place::Top => "a sandbox hides the jobs around it, and one of them may hold it",
-        Place::Shares { .. } | Place::Borrows { .. } => "it is inside another heavy job, where waiting could deadlock",
-    };
-    say(&format!("not waiting for {names}: {why}"));
 }
 
 /// Replaces this process with the command: it runs in the slot of the job around it.
@@ -130,6 +128,7 @@ struct Job<'a> {
     nesting: &'a Nesting,
     slot: SlotNeed,
     wait_for: &'a BTreeSet<ResourceName>,
+    may_wait: bool,
     skipped: &'a BTreeSet<ResourceName>,
 }
 
@@ -141,11 +140,16 @@ impl Job<'_> {
             lane: self.lane,
             slot: self.slot,
             wait_for: self.wait_for,
+            may_wait_for_resources: self.may_wait,
             directory: DirKey::of(request.directory_name.as_bytes()),
             tree_hidden: self.nesting.tree_hidden,
         };
         let Acquired { held, turn, held_seconds, machine } = match acquire(store, &config.policy, &want) {
             Ok(acquired) => acquired,
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                say(&error.to_string());
+                return Outcome::Done(CANNOT_QUEUE);
+            }
             Err(error) => {
                 say(&format!("cannot queue in {}: {error}", store.directory().display()));
                 return Outcome::Done(CANNOT_QUEUE);
@@ -303,37 +307,89 @@ fn ended(exit: Option<std::io::Result<Exit>>) -> Exit {
     }
 }
 
+/// The processes of one job, found again at each look: a process can start others while it is being stopped.
+struct Tree {
+    known: BTreeSet<Pid>,
+    /// Every process at the first look. What came later in our group and lost its parent may be part of the job.
+    before: BTreeSet<Pid>,
+    /// Whether an orphan that may be part of the job turned up.
+    may_have_lost_one: bool,
+}
+
+impl Tree {
+    fn of(child: Pid) -> (Self, bool) {
+        let processes = all_processes();
+        let sees_child = processes.get(&child).is_some_and(|process| process.parent == sys::own_pid());
+        let mut tree = Self {
+            known: BTreeSet::from([child]),
+            before: processes.keys().copied().collect(),
+            may_have_lost_one: false,
+        };
+        tree.add_descendants(&processes);
+        (tree, sees_child)
+    }
+
+    fn add_descendants(&mut self, processes: &HashMap<Pid, sys::Process>) {
+        loop {
+            let more: Vec<Pid> = processes
+                .iter()
+                .filter(|(pid, process)| self.known.contains(&process.parent) && !self.known.contains(pid))
+                .map(|(pid, _)| *pid)
+                .collect();
+            if more.is_empty() {
+                return;
+            }
+            self.known.extend(more);
+        }
+    }
+
+    /// Adds what the job started since the last look and forgets what ended, whose pid another process can get.
+    fn look_again(&mut self) {
+        let processes = all_processes();
+        self.add_descendants(&processes);
+        self.known.retain(|pid| processes.contains_key(pid));
+        self.may_have_lost_one |= processes.iter().any(|(pid, process)| {
+            process.parent == 1
+                && process.group == sys::own_group()
+                && !self.before.contains(pid)
+                && !self.known.contains(pid)
+        });
+    }
+}
+
+fn all_processes() -> HashMap<Pid, sys::Process> {
+    sys::all_pids().into_iter().filter_map(|pid| Some((pid, sys::process(pid)?))).collect()
+}
+
 /// Stops a short job and what it started: killing a package manager alone leaves its runtime running.
 ///
 /// The job stays in the process group of `heavy`, so whatever kills that group ends the job too. The flag is
-/// false when a sandbox hid or protected what the job started, which may then still run.
+/// false when some of it may still run, as when a sandbox hid or protected what the job started.
 fn stop_tree(child: Pid, exits: &Receiver<std::io::Result<Exit>>) -> (Exit, bool) {
-    let parents: HashMap<Pid, Pid> =
-        sys::all_pids().into_iter().filter_map(|pid| Some((pid, sys::process(pid)?.parent))).collect();
-    let mut tree = vec![child];
-    let mut next = 0;
-    while let Some(&parent) = tree.get(next) {
-        let children: Vec<Pid> = parents
-            .iter()
-            .filter(|(pid, its_parent)| **its_parent == parent && !tree.contains(pid))
-            .map(|(pid, _)| *pid)
-            .collect();
-        tree.extend(children);
-        next += 1;
-    }
-    let mut stopped_all = parents.get(&child) == Some(&sys::own_pid());
+    let (mut tree, mut stopped_all) = Tree::of(child);
     let mut exit = None;
     for signal in [sys::SIGTERM, sys::SIGKILL] {
         // The job's own pid is free for reuse once it was waited for.
-        for pid in tree.iter().filter(|pid| exit.is_none() || **pid != child) {
-            if sys::send_signal(*pid, signal).is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied) {
+        for pid in tree.known.iter().filter(|pid| exit.is_none() || **pid != child) {
+            if sys::send_signal(*pid, signal).is_err_and(|error| error.kind() == ErrorKind::PermissionDenied) {
                 stopped_all = false;
             }
         }
-        if exit.is_none() {
-            exit = exits.recv_timeout(STOP_GRACE).ok();
+        let signaled = Instant::now();
+        while signaled.elapsed() < STOP_GRACE {
+            if exit.is_none() {
+                exit = exits.recv_timeout(STOP_LOOK).ok();
+            } else {
+                std::thread::sleep(STOP_LOOK);
+            }
+            tree.look_again();
+            let is_done = if signal == sys::SIGTERM { exit.is_some() } else { exit.is_some() && tree.known.is_empty() };
+            if is_done || !stopped_all {
+                break;
+            }
         }
     }
+    stopped_all &= tree.known.is_empty() && !tree.may_have_lost_one;
     // What no signal could stop yet still needs its slot.
     (ended(exit.or_else(|| exits.recv().ok())), stopped_all)
 }

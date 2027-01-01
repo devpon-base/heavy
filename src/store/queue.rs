@@ -2,7 +2,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -50,6 +50,8 @@ impl Store {
         let draft = directory.join(format!(".{name}"));
         let path = directory.join(name.to_string());
         let mut lock = OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(&draft)?;
+        // A strict umask would hide the ticket from its own owner, which would then never find itself first.
+        lock.set_permissions(fs::Permissions::from_mode(0o600))?;
         let text = lender.map_or("None".to_owned(), |lender| lender.to_string());
         let published =
             sys::lock(&lock).and_then(|()| lock.write_all(text.as_bytes())).and_then(|()| fs::rename(&draft, &path));

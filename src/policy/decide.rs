@@ -35,11 +35,16 @@ fn lane_turn(view: &View, me: &Waiter, policy: &Policy) -> LaneTurn {
         .filter_map(|slot| Some((slot, view.now - me.seen.get(&slot)?.open_since?)))
         .collect();
     let all = || -> Vec<SlotIndex> { candidates.iter().map(|(slot, _)| *slot).collect() };
+    let anyones = || -> Vec<SlotIndex> {
+        candidates.iter().filter(|(_, open_for)| *open_for > ANYONES).map(|(slot, _)| *slot).collect()
+    };
     let head = queue.tickets().first().map(|ticket| &ticket.name);
 
     if me.lane == Lane::Short || layout.slots == 1 {
-        let is_next = is_mine(head, queue, me);
-        return LaneTurn { slots: if is_next { all() } else { Vec::new() }, turn: newcomer_or(Turn::Arrival), is_next };
+        if is_mine(head, queue, me) {
+            return LaneTurn { slots: all(), turn: newcomer_or(Turn::Arrival), is_next: true };
+        }
+        return LaneTurn { slots: anyones(), turn: Turn::Anyone, is_next: false };
     }
     let left_free = candidates.iter().any(|(_, open_for)| *open_for > LEFT_FREE);
     let (whose, turn) = if left_free {
@@ -50,8 +55,7 @@ fn lane_turn(view: &View, me: &Waiter, policy: &Policy) -> LaneTurn {
     if is_mine(whose, queue, me) {
         return LaneTurn { slots: all(), turn: newcomer_or(turn), is_next: true };
     }
-    let anyones = candidates.iter().filter(|(_, open_for)| *open_for > ANYONES).map(|(slot, _)| *slot).collect();
-    LaneTurn { slots: anyones, turn: Turn::Anyone, is_next: false }
+    LaneTurn { slots: anyones(), turn: Turn::Anyone, is_next: false }
 }
 
 /// Whether this waiter is the first live one in the line of every resource it waits for, and each is free.
@@ -212,6 +216,20 @@ mod tests {
             Decision::Try { loan: false, slots: slots(&[0]), turn: Turn::LeastUsed }
         );
         assert_eq!(look(&view, &mut waiter(Lane::Normal, Some(&big)), &policy), wait(Pace::Slow, TicketStep::Keep));
+    }
+
+    #[test]
+    fn a_short_waiter_passes_one_that_leaves_the_slot_free() {
+        let (stuck, later) = (ticket(30.0, Some("a"), 1), ticket(20.0, Some("a"), 2));
+        let mut view = view(vec![busy(), busy(), busy(), SlotState::Free, busy()]);
+        view.lanes[1] = QueueView::Listed(vec![stuck, later.clone()]);
+        let (policy, mut me) = (policy(4), waiter(Lane::Short, Some(&later)));
+        assert_eq!(look(&view, &mut me, &policy), wait(Pace::Slow, TicketStep::Keep));
+        view.now = T + Duration::from_secs(9);
+        assert_eq!(
+            look(&view, &mut me, &policy),
+            Decision::Try { loan: false, slots: slots(&[3]), turn: Turn::Anyone }
+        );
     }
 
     #[test]

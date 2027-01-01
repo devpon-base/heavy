@@ -8,8 +8,10 @@ use crate::model::{JobId, Lane, SlotIndex};
 
 /// The rank that the next extra job starts at: one more than the extras in use now, whatever their index.
 pub fn next_rank(view: &View, policy: &Policy) -> usize {
-    let is_busy = |slot: &SlotIndex| matches!(view.slots.get(usize::from(slot.0)), Some(SlotState::Busy { .. }));
-    1 + policy.layout.extra().filter(is_busy).count()
+    // A slot that cannot be read may be in use.
+    let may_be_busy =
+        |slot: &SlotIndex| view.slots.get(usize::from(slot.0)).is_some_and(|slot| *slot != SlotState::Free);
+    1 + policy.layout.extra().filter(may_be_busy).count()
 }
 
 /// Whether one more extra job may start now.
@@ -52,9 +54,9 @@ fn after_ramp(view: &View, policy: &Policy) -> Machine {
     }
     let share_left = |slot: &SlotState| match slot {
         SlotState::Busy { job: Some(JobId { start: Some(start), .. }), .. } => {
-            // A start after now is of a clock that moved, and counts as a start now.
-            let age = (view.now_epoch - start.0 as f64 / 1e9).max(0.0);
-            (1.0 - age / ramp.seconds).max(0.0)
+            let age = view.now_epoch - start.0 as f64 / 1e9;
+            // A start after now is of a clock that moved. Counting it as new would last until the clock catches up.
+            if age < 0.0 { 0.0 } else { (1.0 - age / ramp.seconds).max(0.0) }
         }
         _ => 0.0,
     };
@@ -240,7 +242,16 @@ mod tests {
         assert!(room(5.0, 0.34, 90.0));
         assert!(!room(0.0, 0.9, 46.9), "2% of memory less is under 45%");
         assert!(room(0.0, 0.9, 47.0));
-        assert!(!room(-30.0, 0.9, 46.9), "a start after now counts as a start now");
+        assert!(room(-3600.0, 0.28, 45.0), "after the clock moved back, a running job is not new for an hour");
+    }
+
+    #[test]
+    fn an_extra_slot_that_cannot_be_read_counts_as_in_use() {
+        let mut view = view(&[]);
+        assert_eq!(next_rank(&view, &policy()), 1);
+        let first_extra = policy().layout.extra().next().unwrap();
+        view.slots[usize::from(first_extra.0)] = SlotState::Denied;
+        assert_eq!(next_rank(&view, &policy()), 2);
     }
 
     #[test]

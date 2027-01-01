@@ -317,27 +317,33 @@ pub enum Plan {
     Supervise {
         slot: SlotNeed,
         wait_for: BTreeSet<ResourceName>,
-        /// Needed, but not waited for, because waiting could deadlock with the job around this one.
+        /// False when a job around this one holds a resource that sorts after one of `wait_for`. Jobs that take
+        /// resources in name order cannot wait for each other in a circle, and this one would not.
+        may_wait: bool,
+        /// Needed, but not waited for, because the job around this one may hold it.
         skipped: BTreeSet<ResourceName>,
     },
 }
 
 impl Plan {
-    /// Decides what a job waits for from where it is. A nested job never waits for a second resource.
+    /// Decides what a job waits for from where it is.
     pub fn of(needs: &BTreeSet<ResourceName>, nesting: &Nesting) -> Self {
-        let (wait_for, skipped) = match &nesting.ancestors_hold {
-            AncestorResources::Unknown => (BTreeSet::new(), needs.clone()),
+        let (wait_for, may_wait, skipped) = match &nesting.ancestors_hold {
+            AncestorResources::Unknown => (BTreeSet::new(), true, needs.clone()),
             AncestorResources::Known(held) => {
                 let new: BTreeSet<ResourceName> =
                     needs.iter().filter(|name| !held.contains_key(name)).cloned().collect();
-                if held.is_empty() { (new, BTreeSet::new()) } else { (BTreeSet::new(), new) }
+                let in_order = held.keys().next_back().is_none_or(|last| new.iter().all(|name| name > last));
+                (new, in_order, BTreeSet::new())
             }
         };
         match nesting.place {
             Place::Shares { .. } if wait_for.is_empty() => Plan::Exec { skipped },
-            Place::Shares { .. } => Plan::Supervise { slot: SlotNeed::Shared, wait_for, skipped },
-            Place::Borrows { lender } => Plan::Supervise { slot: SlotNeed::OwnOrLoan(lender), wait_for, skipped },
-            Place::Top => Plan::Supervise { slot: SlotNeed::Own, wait_for, skipped },
+            Place::Shares { .. } => Plan::Supervise { slot: SlotNeed::Shared, wait_for, may_wait, skipped },
+            Place::Borrows { lender } => {
+                Plan::Supervise { slot: SlotNeed::OwnOrLoan(lender), wait_for, may_wait, skipped }
+            }
+            Place::Top => Plan::Supervise { slot: SlotNeed::Own, wait_for, may_wait, skipped },
         }
     }
 }
@@ -427,7 +433,7 @@ mod tests {
         let nesting = Nesting { place: Place::Top, tree_hidden: false, ancestors_hold: held(&[]) };
         assert_eq!(
             Plan::of(&names(&["a", "b"]), &nesting),
-            Plan::Supervise { slot: SlotNeed::Own, wait_for: names(&["a", "b"]), skipped: names(&[]) }
+            Plan::Supervise { slot: SlotNeed::Own, wait_for: names(&["a", "b"]), may_wait: true, skipped: names(&[]) }
         );
     }
 
@@ -442,10 +448,22 @@ mod tests {
         assert_eq!(Plan::of(&names(&["a"]), &shares(&["a"])), Plan::Exec { skipped: names(&[]) });
         assert_eq!(
             Plan::of(&names(&["a"]), &shares(&[])),
-            Plan::Supervise { slot: SlotNeed::Shared, wait_for: names(&["a"]), skipped: names(&[]) }
+            Plan::Supervise { slot: SlotNeed::Shared, wait_for: names(&["a"]), may_wait: true, skipped: names(&[]) }
         );
-        // A job around it holds `a`: waiting for `b` could deadlock with another job that holds `b` and wants `a`.
-        assert_eq!(Plan::of(&names(&["a", "b"]), &shares(&["a"])), Plan::Exec { skipped: names(&["b"]) });
+    }
+
+    #[test]
+    fn a_nested_job_waits_for_a_second_resource_only_in_name_order() {
+        let holds_b =
+            Nesting { place: Place::Shares { holder: job(0) }, tree_hidden: false, ancestors_hold: held(&["b"]) };
+        let waits = |needs: &[&str]| match Plan::of(&names(needs), &holds_b) {
+            Plan::Supervise { wait_for, may_wait, .. } => (wait_for, may_wait),
+            Plan::Exec { .. } => panic!("it needs a resource"),
+        };
+        assert_eq!(waits(&["b", "c"]), (names(&["c"]), true));
+        // Another job can hold `a` and wait for `b`.
+        assert_eq!(waits(&["a", "b"]), (names(&["a"]), false));
+        assert_eq!(waits(&["a", "c"]), (names(&["a", "c"]), false));
     }
 
     #[test]
@@ -453,12 +471,17 @@ mod tests {
         let hidden = Nesting { place: Place::Top, tree_hidden: true, ancestors_hold: AncestorResources::Unknown };
         assert_eq!(
             Plan::of(&names(&["a"]), &hidden),
-            Plan::Supervise { slot: SlotNeed::Own, wait_for: names(&[]), skipped: names(&["a"]) }
+            Plan::Supervise { slot: SlotNeed::Own, wait_for: names(&[]), may_wait: true, skipped: names(&["a"]) }
         );
         let borrows = Nesting { place: Place::Borrows { lender: job(1) }, ..hidden };
         assert_eq!(
             Plan::of(&names(&["a"]), &borrows),
-            Plan::Supervise { slot: SlotNeed::OwnOrLoan(job(1)), wait_for: names(&[]), skipped: names(&["a"]) }
+            Plan::Supervise {
+                slot: SlotNeed::OwnOrLoan(job(1)),
+                wait_for: names(&[]),
+                may_wait: true,
+                skipped: names(&["a"])
+            }
         );
     }
 }

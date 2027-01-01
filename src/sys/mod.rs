@@ -23,6 +23,7 @@ pub use os::{all_pids, free_memory_percent, process};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Process {
     pub parent: Pid,
+    pub group: Pid,
     /// Stopped, as after Ctrl+Z.
     pub is_suspended: bool,
 }
@@ -37,6 +38,12 @@ pub fn own_pid() -> Pid {
 
 pub fn parent_pid() -> Pid {
     std::os::unix::process::parent_id()
+}
+
+/// The process group of this process, which its job shares.
+pub fn own_group() -> Pid {
+    // SAFETY: `getpgrp` takes nothing and cannot fail.
+    unsafe { libc::getpgrp() as Pid }
 }
 
 pub fn is_suspended(pid: Pid) -> bool {

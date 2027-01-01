@@ -40,14 +40,14 @@ fn vm_statistics() -> Option<[u32; 64]> {
     (unsafe { host_statistics64(host(), HOST_VM_INFO64, words.as_mut_ptr(), &mut count) } == 0).then_some(words)
 }
 
-/// What the kernel says of `pid`, or `None` when it is gone or a sandbox hides it.
+/// What the kernel says of `pid`, or `None` when it is gone, ended and not waited for yet, or hidden by a sandbox.
 pub fn process(pid: Pid) -> Option<Process> {
     // struct proc_bsdshortinfo: pid, parent pid, group, status, then names and ids this does not read.
     let mut info = [0u32; 16];
     let size = size_of_val(&info) as i32;
     // SAFETY: the kernel writes at most `size` bytes into the buffer.
     let written = unsafe { proc_pidinfo(pid as i32, PROC_PIDT_SHORTBSDINFO, 0, info.as_mut_ptr().cast(), size) };
-    (written == size).then_some(Process { parent: info[1], is_suspended: info[3] == SSTOP })
+    (written == size).then_some(Process { parent: info[1], group: info[2], is_suspended: info[3] == SSTOP })
 }
 
 /// Every pid, or none in a sandbox that denies the list.

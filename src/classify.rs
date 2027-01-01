@@ -107,7 +107,7 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && haystack.windows(needle.len()).any(|window| window == needle)
 }
 
-/// The resources a job needs: named by `--resource`, by a `match` string in an argument or in its script, or by a
+/// The resources a job needs: named by `--resource`, by a `match` string in its command line or in its script, or by a
 /// `heavy: resource=<name>` line in its script.
 pub fn needs(
     argv: &[OsString],
@@ -115,7 +115,8 @@ pub fn needs(
     explicit: &[ResourceName],
     resources: &BTreeMap<ResourceName, Vec<String>>,
 ) -> BTreeSet<ResourceName> {
-    let mut texts: Vec<Vec<u8>> = argv.iter().map(|word| word.as_bytes().to_ascii_lowercase()).collect();
+    let words: Vec<&[u8]> = argv.iter().map(|word| word.as_bytes()).collect();
+    let mut texts = vec![words.join(&b' ').to_ascii_lowercase()];
     texts.extend(script.map(<[u8]>::to_ascii_lowercase));
     let mut needs: BTreeSet<ResourceName> = explicit.iter().cloned().collect();
     for (name, matches) in resources {
@@ -258,7 +259,11 @@ pub fn is_restartable<'a>(
     let command = words[program_index(&words, &config.wrappers)..].join(" ");
     config.restartable.iter().any(|check| {
         check.run.find(&command).is_some_and(|found| {
-            found.start() == 0 && !check.unless.as_ref().is_some_and(|unless| unless.is_match(&command[found.end()..]))
+            // A whole word: `pytest` must not match `pytest-deploy`.
+            let ends_a_word = command[found.end()..].chars().next().is_none_or(char::is_whitespace);
+            found.start() == 0
+                && ends_a_word
+                && !check.unless.as_ref().is_some_and(|unless| unless.is_match(&command[found.end()..]))
         })
     })
 }
@@ -276,6 +281,10 @@ impl Files for Disk {
     }
 
     fn head(&self, path: &Path, limit: usize) -> Option<Vec<u8>> {
+        // Opening a named pipe would wait for a writer.
+        if !path.is_file() {
+            return None;
+        }
         let mut text = Vec::new();
         std::fs::File::open(path).ok()?.take(limit as u64).read_to_end(&mut text).ok()?;
         Some(text)
@@ -348,6 +357,14 @@ mod tests {
         assert_eq!(names(&needs(&argv("sh -c x Unity -batchMode"), None, &[], &unity())), ["unity"]);
         assert_eq!(names(&needs(&argv("sh run.sh --flags=-quit,-BATCHMODE"), None, &[], &unity())), ["unity"]);
         assert!(needs(&argv("go test ./batchmode"), None, &[], &unity()).is_empty());
+    }
+
+    #[test]
+    fn a_match_string_can_span_words() {
+        let simulator =
+            BTreeMap::from([(ResourceName::parse("simulator").unwrap(), vec!["xcodebuild test".to_owned()])]);
+        assert_eq!(names(&needs(&argv("env A=1 xcodebuild test -scheme App"), None, &[], &simulator)), ["simulator"]);
+        assert!(needs(&argv("xcodebuild build -scheme test"), None, &[], &simulator).is_empty());
     }
 
     #[test]
@@ -465,6 +482,8 @@ mod tests {
             "vitest",
             "sh -c go test",
             "make test",
+            "pytest-deploy",
+            "go test-and-publish",
             "env REQUIRE_INTEGRATION=1 go test ./db",
         ] {
             assert!(!restartable(command, &["PATH"]), "{command}");

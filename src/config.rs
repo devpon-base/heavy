@@ -165,7 +165,7 @@ const DEFAULT_RANKS: [FileRank; 4] = [
     FileRank { load_per_core: 1.0, min_free_percent: 55.0, min_idle_share: 0.39, max_swap_in_kib: SWAP_IN_KIB },
 ];
 
-/// What the file may set. Every field is optional, and one wrong value rejects the whole file.
+/// What the file may set. Every field is optional.
 #[derive(Default)]
 struct FileValues {
     slots: Option<u16>,
@@ -197,11 +197,10 @@ pub fn load(file: Option<&str>, env: impl Fn(&str) -> Option<String>, cores: u32
     let mut sources = BTreeMap::new();
     let (values, file_is_valid) = match file.map(parse_file) {
         None => (FileValues::default(), true),
-        Some(Ok(values)) => (values, true),
-        Some(Err(found)) => {
+        Some((values, found)) => {
+            let is_valid = found.is_empty();
             problems.extend(found.into_iter().map(|problem| format!("{FILE_NAME}: {problem}")));
-            problems.push(format!("{FILE_NAME} is not used until it is fixed"));
-            (FileValues::default(), false)
+            (values, is_valid)
         }
     };
     let mut from_env = |name: &'static str, key: &'static str, at_least: f64| -> Option<f64> {
@@ -303,9 +302,16 @@ pub fn load(file: Option<&str>, env: impl Fn(&str) -> Option<String>, cores: u32
 const MAX_SLOTS: u16 = 64;
 const MAX_EXTRA: usize = 16;
 
-fn parse_file(text: &str) -> Result<FileValues, Vec<String>> {
-    let mut table =
-        text.parse::<toml::Table>().map_err(|error| vec![error.to_string().trim_end().replace('\n', " | ")])?;
+/// The values that are right, and what is wrong with the others. A wrong value must not take the limits that are
+/// right with it, or one typing mistake would let more jobs run.
+fn parse_file(text: &str) -> (FileValues, Vec<String>) {
+    let mut table = match text.parse::<toml::Table>() {
+        Ok(table) => table,
+        Err(error) => {
+            let problem = error.to_string().trim_end().replace('\n', " | ");
+            return (FileValues::default(), vec![format!("{problem}, so nothing in the file is used")]);
+        }
+    };
     let mut problems = Vec::new();
     let mut values = FileValues::default();
     {
@@ -316,7 +322,8 @@ fn parse_file(text: &str) -> Result<FileValues, Vec<String>> {
         values.wrappers = top.strings("wrappers");
         values.never_restart_env = top.pattern("never_restart_env");
     }
-    values.extra = table.remove("extra").and_then(|extra| parse_ranks(extra, &mut problems));
+    // A table of ranks that is wrong opens no extra slot, because what is left of it could ask for less room.
+    values.extra = table.remove("extra").map(|extra| parse_ranks(extra, &mut problems).unwrap_or_default());
     if let Some(mut ramp) = take_table(&mut table, "ramp", &mut problems) {
         let mut reader = Reader { table: &mut ramp, path: "ramp.", problems: &mut problems };
         values.ramp_seconds = reader.number("seconds", 0.0);
@@ -364,12 +371,16 @@ fn parse_file(text: &str) -> Result<FileValues, Vec<String>> {
                     problems.push(format!("restartable[{index}] must be a table"));
                     continue;
                 };
+                let problems_before = problems.len();
                 let mut reader = Reader { table: &mut entry, path: &path, problems: &mut problems };
                 let run = reader.pattern("run");
                 let unless = reader.pattern("unless");
                 reader.finish();
                 match run {
-                    Some(run) => values.restartable.push(Restartable { run, unless }),
+                    Some(run) if problems.len() == problems_before => {
+                        values.restartable.push(Restartable { run, unless });
+                    }
+                    Some(_) => {}
                     None => problems.push(format!("{path}run is missing")),
                 }
             }
@@ -377,7 +388,7 @@ fn parse_file(text: &str) -> Result<FileValues, Vec<String>> {
         Some(_) => problems.push("restartable must be written as [[restartable]] entries".to_owned()),
     }
     Reader { table: &mut table, path: "", problems: &mut problems }.finish();
-    if problems.is_empty() { Ok(values) } else { Err(problems) }
+    (values, problems)
 }
 
 /// `extra` is a count, which takes that many ranks from the start of the built-in table, or `[[extra]]`
@@ -399,6 +410,7 @@ fn parse_ranks(extra: toml::Value, problems: &mut Vec<String>) -> Option<Vec<Fil
         }
     };
     let mut ranks = Vec::new();
+    let problems_before = problems.len();
     for (index, entry) in entries.into_iter().enumerate() {
         let path = format!("extra[{index}].");
         let toml::Value::Table(mut entry) = entry else {
@@ -418,7 +430,7 @@ fn parse_ranks(extra: toml::Value, problems: &mut Vec<String>) -> Option<Vec<Fil
             _ => problems.push(format!("{path}load_per_core and {path}min_free_percent must both be set")),
         }
     }
-    Some(ranks)
+    (problems.len() == problems_before).then_some(ranks)
 }
 
 fn take_table(table: &mut toml::Table, key: &str, problems: &mut Vec<String>) -> Option<toml::Table> {
@@ -689,11 +701,11 @@ mod tests {
     }
 
     #[test]
-    fn one_wrong_value_rejects_the_whole_file_and_names_every_problem() {
+    fn a_wrong_value_leaves_the_right_ones_in_force_and_every_problem_is_named() {
         let file = "slots = 0\nshrot_seconds = 5\nextra = 3\n[resource.Bad_Name]\nmatch = 1\n[ramp]\nload = 1\n";
         let loaded = load(Some(file), no_env, 4);
         assert!(!loaded.file_is_valid);
-        assert_eq!(loaded.config.policy.layout, Layout { slots: 4, extra: 4 });
+        assert_eq!(loaded.config.policy.layout, Layout { slots: 4, extra: 3 });
         let problems = loaded.problems.join("\n");
         for part in ["slots must be", "shrot_seconds is not a known key", "Bad_Name", "ramp.load is not a known key"] {
             assert!(problems.contains(part), "{part}: {problems}");
@@ -704,7 +716,16 @@ mod tests {
     fn text_that_is_not_toml_is_one_problem() {
         let loaded = load(Some("slots = = 4"), no_env, 4);
         assert!(!loaded.file_is_valid);
-        assert_eq!(loaded.problems.len(), 2, "{:?}", loaded.problems);
+        assert_eq!(loaded.problems.len(), 1, "{:?}", loaded.problems);
+    }
+
+    #[test]
+    fn a_wrong_limit_never_lets_more_jobs_run() {
+        let wrong_rank = "[[extra]]\nload_per_core = 2\nmin_free_percent = 30\nmin_idle_share = 'half'\n";
+        assert_eq!(load(Some(wrong_rank), no_env, 4).config.policy.layout.extra, 0);
+        let wrong_unless = "[[restartable]]\nrun = 'make lint'\nunless = '('\n";
+        let built_in = load(None, no_env, 4).config.restartable.len();
+        assert_eq!(load(Some(wrong_unless), no_env, 4).config.restartable.len(), built_in);
     }
 
     #[test]

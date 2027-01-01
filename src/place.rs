@@ -114,8 +114,8 @@ fn ancestor_resources(
         }
     }
     let is_nested = place != Place::Top;
-    // An unnamed holder can be the job around this one, and a hidden tree can hide such a job altogether.
-    if (is_nested && a_holder_is_unnamed) || (tree_hidden && !is_nested) {
+    // An unnamed holder can be the job around this one.
+    if is_nested && a_holder_is_unnamed {
         return AncestorResources::Unknown;
     }
     if tree_hidden {

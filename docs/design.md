@@ -1,0 +1,96 @@
+# Design
+
+This document explains how `heavy` decides and why it is built this way. Read [configuration.md](configuration.md) for the values.
+
+## The problem
+
+One developer machine now runs many coding agents. Each agent starts test suites and builds as if it owned the machine. Nobody sees the total. When too many run at once they fight over memory, the machine swaps, and every suite gets slower, often slow enough to hit its own timeouts.
+
+A fixed limit on parallel jobs prevents that, and it wastes the machine when the jobs are light. So `heavy` has two parts: a small number of base slots that are always open, and extra slots that open only while the machine has room.
+
+## No daemon
+
+Every `heavy` process is equal. There is no server to install, start, upgrade or find dead. All state is files in one directory:
+
+| File | Purpose |
+| --- | --- |
+| `slot-N.lock` | an advisory lock held by the `heavy` that runs a job in slot N. The text names the holder |
+| `slot-N.lock.loan` | the lock of a nested job that borrows slot N |
+| `slot-extra.lock` | lets one extra job start at a time, and records when the last one did |
+| `NAME.lock` | the lock of a resource |
+| `queue/`, `queue-short/`, `queue-NAME/` | one ticket per waiter, named by arrival time, directory and process |
+| `log.jsonl` | one line per finished job |
+
+Locks come from `flock`. The kernel frees them when a process ends for any reason, `kill -9` and a crash included, so a slot cannot leak. That rules out the token pools of a jobserver, where a killed client takes its token with it.
+
+Waiters poll. The next in line looks every 50 ms and all others once a second. A daemon could wake them sooner, and would need its own recovery.
+
+## One pure decision
+
+Each pass of the waiting loop takes one look at the files and at the machine, then calls `decide(view, me, policy)`. That function touches no file, clock or process. It returns what to try or how long to wait. This is what makes the rules testable: `tests/simulator.rs` runs many waiters through random schedules, some with stale looks, and checks that no slot is used twice and none stays idle while someone may use it.
+
+| Module | Responsibility |
+| --- | --- |
+| `cli`, `config` | read arguments, environment and file |
+| `classify` | find the program in a command line, its resources, and whether it may start twice |
+| `place` | find out whether this process runs inside another job |
+| `policy` | every rule, as pure functions |
+| `store` | every file under `HEAVY_DIR` |
+| `acquire` | the loop: look, decide, take |
+| `run` | start the job, forward signals, stop a short job that runs over |
+| `journal`, `status` | the log, the report and the status output |
+| `sys` | every system call |
+
+## Who goes next
+
+**Lanes.** A job is normal or short. Short jobs have one slot that no normal job can take, so a typecheck does not wait behind an hour of end-to-end tests. Short jobs run in arrival order, and use a normal slot when no normal job waits for it.
+
+**Fairness.** A free normal slot goes to the directory that used the normal slots least in the last hour. Git worktrees of one repository count as one directory. One project with twenty agents therefore cannot starve a project with one. A job that waited four hours goes first regardless.
+
+**Disagreement.** Waiters compute the turn on their own, and can disagree, for example when a sandbox denies one of them the log. A slot that stays free for 4.5 seconds goes to the oldest waiter. After 8.5 seconds anyone may take it.
+
+## When extra slots open
+
+The next extra job has a rank: one more than the number of extra jobs running now. Each rank asks for more room than the one before, in four readings: the 1-minute load, free memory, idle cores and the rate at which pages come back from swap. Rank 2 and above also follow these rules:
+
+- All four readings must exist. What cannot be measured counts as no room.
+- A job that started a moment ago has not used its memory yet. For ten seconds `heavy` counts a falling share of one core and 2% of memory as taken by it.
+- Two such starts are at least two seconds apart across the machine, and the readings are checked again under one lock just before the start.
+
+Nothing is stopped when the room goes away. The extra jobs run to their end and no new one starts.
+
+The swap rule uses the rate, not the amount. Swap in use stays high for hours after the pressure ended, while pages being read back mean that programs are waiting for memory now.
+
+**Overload hold.** When load or memory is far past the limits because of work outside `heavy`, a free base slot stays closed for a bounded time. The bound matters. An outside program that never stops must not stop the queue.
+
+## Jobs inside jobs
+
+A script that runs under `heavy` may call `heavy` again. If the inner call waited for a slot of its own, the outer job would hold one slot while waiting for a second, and enough such jobs would block each other forever. So a nested job shares the slot of the job around it.
+
+Some programs clear the environment of what they start. `heavy` then finds the outer job through the process tree, and the nested jobs borrow its slot one at a time.
+
+Resources follow the same idea. A job takes its slot and every resource it needs in one attempt or takes none, so no job waits while it holds a lock that another needs. A nested job that needs a resource held by a job around it uses it. When it needs a second one, it waits only if the name sorts after all names already held, which rules out a circle. Nested jobs stand at the front of a resource's line, because the job ahead of them may be waiting for the very slot they run in.
+
+## Known limits
+
+- **Your processes are yours to stop.** A stop signal to `heavy` goes to the job's own process, as in a shell. What that process leaves running in the background is no longer counted, and its slot is free.
+- **A job that needs two resources keeps its place in both lines.** While one of them is busy, later jobs wait for the other one too.
+- **Do not delete the lock files while jobs run.** A new file is a new lock, and two jobs would then share a slot. To start over, stop all jobs first.
+- **Cooperative.** A program started without `heavy` is not limited. Its load is seen, and it is never stopped.
+- **Light work can be slower.** When all jobs together fit on the machine, no limiter at all finishes sooner. See [benchmarks.md](benchmarks.md).
+- **Killing only the wrapper.** If someone sends `kill -9` to `heavy` alone, its slot frees while its job still runs. Kill the process group instead. Other signals are forwarded to the job.
+- **The machine is the unit.** Jobs do not declare CPU or memory needs. `heavy` reads the total and does not predict the peak of a single job.
+- **Readings lag.** The 1-minute load needs time to rise and fall. The settle time and the ramp exist to cover that.
+- **Containers.** Inside a container, load, idle cores and memory are those of the host or virtual machine, not of the container's own quota.
+- **Local file systems only.** `flock` on a network share is not reliable enough to depend on.
+- **macOS and Linux only.**
+
+## Alternatives considered
+
+| Approach | Why not here |
+| --- | --- |
+| A daemon with a socket | one more process to supervise, and a single point of failure, to save at most a second per hand-off |
+| A jobserver, as in GNU make and Ninja | one pool across tools, but a client killed with `kill -9` never returns its token |
+| `nice` or cgroups only | they divide the CPU and do not stop ten suites from filling the memory together |
+| Suspending jobs when memory runs short, as `parallel --memsuspend` does | a suspended test hits its timeouts, and its memory has to move to swap to help anyone |
+| Jobs that declare their needs, as in Bazel | agents start arbitrary commands, and nobody knows their peak in advance |

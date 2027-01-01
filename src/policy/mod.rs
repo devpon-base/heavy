@@ -46,7 +46,7 @@ pub enum SlotState {
 
 /// The tickets of live waiters that are not suspended, oldest first.
 ///
-/// The list is complete whenever a slot is free. While every slot is busy it may stop after the first ticket, or
+/// The list is complete whenever a slot is free that the waiter may use. Otherwise it may stop after the first ticket, or
 /// hold later tickets whose owners were not checked: it then only sets the pace of the next look.
 #[derive(Clone, Debug, PartialEq)]
 pub enum QueueView {

@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::fs::File;
-use std::io;
+use std::io::{self, ErrorKind};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::config::Policy;
@@ -16,6 +16,9 @@ const FAST_LOOK: Duration = Duration::from_millis(50);
 const SLOW_LOOK: Duration = Duration::from_secs(1);
 /// A nested job that waited this long while no slot changed hands may be waiting for a job that waits for it.
 const STALLED_LOAN: Duration = Duration::from_secs(600);
+
+/// Longer than any wait, and shorter than the time since the epoch.
+const AHEAD_NS: u64 = 1 << 60;
 
 /// A slot of this job's own, or the loan of the slot of the job around it.
 pub struct Grant {
@@ -55,6 +58,8 @@ pub struct Want<'a> {
     pub lane: Lane,
     pub slot: SlotNeed,
     pub wait_for: &'a BTreeSet<ResourceName>,
+    /// False when waiting for a resource could deadlock with a job that waits for one a job around this one holds.
+    pub may_wait_for_resources: bool,
     pub directory: DirKey,
     pub tree_hidden: bool,
 }
@@ -79,7 +84,10 @@ pub fn acquire(store: &Store, policy: &Policy, want: &Want) -> io::Result<Acquir
     // One arrival time in every line, so all lines order two waiters the same way. Kept until the job may run.
     let mut resource_tickets = Vec::new();
     if !want.wait_for.is_empty() {
-        let name = TicketName { arrived_ns, dir: None, pid: me.pid };
+        // A nested job keeps the slot of the job around it busy while it waits, and a job ahead of it may need
+        // that slot. So nested jobs form the front of the line, in arrival order.
+        let place_in_line = if want.slot == SlotNeed::Own { arrived_ns } else { arrived_ns.saturating_sub(AHEAD_NS) };
+        let name = TicketName { arrived_ns: place_in_line, dir: None, pid: me.pid };
         for resource in want.wait_for {
             resource_tickets.push(store.publish(&QueueId::Resource(resource.clone()), name.clone(), None)?);
         }
@@ -106,7 +114,7 @@ pub fn acquire(store: &Store, policy: &Policy, want: &Want) -> io::Result<Acquir
         Ok(())
     };
 
-    let mut observer = Observer::new(store, want.slot != SlotNeed::Shared && policy.asks_for_rates());
+    let mut observer = Observer::new(store, policy, want.slot != SlotNeed::Shared && policy.asks_for_rates());
     let mut told = false;
     let mut held_seconds = 0.0;
     let mut last_look = Instant::now();
@@ -145,6 +153,11 @@ pub fn acquire(store: &Store, policy: &Policy, want: &Want) -> io::Result<Acquir
                     publish(&mut me, &mut lane_ticket)?;
                 }
                 Pace::Fast
+            }
+            Decision::Wait { lane_ticket: TicketStep::Keep | TicketStep::Withdraw, .. }
+                if !want.may_wait_for_resources && !resources_are_free(&view) =>
+            {
+                return Err(io::Error::new(ErrorKind::WouldBlock, busy_message(want)));
             }
             Decision::Wait { pace, lane_ticket: step } => {
                 match step {
@@ -225,9 +238,11 @@ fn take(
             }
             Ok(None) => {}
             // A sandbox can deny a slot that no job used yet. The others are still there.
-            Err(_) => {
+            Err(error) if matches!(error.kind(), ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem) => {
                 observer.denied.insert(*slot);
             }
+            // Anything else can pass, as a file table that is full does.
+            Err(_) => {}
         }
     }
     Ok(None)
@@ -255,6 +270,17 @@ fn take_extra(
     };
     write_extra_start(&extras, now_ns());
     Ok(Some((lock, Some(gate::next_rank(&view, policy)))))
+}
+
+fn resources_are_free(view: &View) -> bool {
+    view.resources.values().all(|resource| !resource.held)
+}
+
+fn busy_message(want: &Want) -> String {
+    let names = want.wait_for.iter().map(ResourceName::as_str).collect::<Vec<_>>().join(" and ");
+    format!(
+        "{names} is in use, and waiting for it here could deadlock, because a job around this one holds another resource. Name every resource on the outermost heavy"
+    )
 }
 
 fn got_message(held: &Held, waited: Duration) -> String {

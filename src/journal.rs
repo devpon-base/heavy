@@ -11,8 +11,8 @@ use crate::model::{HolderText, ResourceName, SlotIndex};
 use crate::policy::usage::Span;
 use crate::sys;
 
-/// Over an hour of log at about 200 jobs an hour. Every version reads this much, so all agree on use.
-const USAGE_LOG_BYTES: u64 = 1 << 17;
+/// Over an hour of log at about 1,500 jobs an hour.
+const USAGE_LOG_BYTES: u64 = 1 << 19;
 /// How far back the last run of a command is looked for: about ten days of a busy machine.
 const HISTORY_LOG_BYTES: u64 = 16 << 20;
 /// Long names are cut, so a row stays well inside what `USAGE_LOG_BYTES` assumes.

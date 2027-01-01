@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
-use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use crate::config::Layout;
@@ -90,7 +90,8 @@ impl Store {
 
     /// Looks at a lock without creating its file. A missing file is a free lock.
     pub fn lock_state(&self, path: &Path) -> LockState {
-        let mut file = match File::open(path) {
+        // Not blocking: opening a named pipe for reading would wait for a writer.
+        let mut file = match OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return LockState::Free,
             Err(_) => return LockState::Denied,
@@ -159,14 +160,14 @@ impl Store {
         }
     }
 
-    /// The resources that have a lock file here, and `known`. Where the directory cannot be listed, `known` alone.
+    /// The resources that have a lock file or a queue here, and `known`. Where the directory cannot be listed, `known` alone.
     pub fn resource_names(&self, known: impl Iterator<Item = ResourceName>) -> BTreeSet<ResourceName> {
         let mut names: BTreeSet<ResourceName> = known.collect();
         for entry in fs::read_dir(&self.directory).into_iter().flatten().flatten() {
             let name = entry.file_name();
             names.extend(
                 name.to_str()
-                    .and_then(|name| name.strip_suffix(".lock"))
+                    .and_then(|name| name.strip_suffix(".lock").or_else(|| name.strip_prefix("queue-")))
                     .and_then(|name| ResourceName::parse(name).ok()),
             );
         }

@@ -45,8 +45,8 @@ Queue:
   job waited for 4 hours. Short jobs run in arrival order. New starts are held for a bounded time
   while the machine is overloaded.
   Up to 4 more jobs run in extra slots while the machine has room, short jobs first. Each one more
-  needs a lower load, more free memory, more idle cores and no swapping, and they start at least
-  2 seconds apart. No running job is stopped when the room goes away.
+  needs a lower load, more free memory, more idle cores and little swapping, and from the
+  second on they start at least 2 seconds apart. No running job is stopped when the room goes away.
   A check that is safe to start twice goes to the short lane without --short when its last run
   passed in half the limit.
 
@@ -70,7 +70,7 @@ Environment:
 Exit codes:
   the command's own, or 128 plus the signal that ended it
   127  the command cannot start
-  125  the job cannot queue, as on a full disk
+  125  the job cannot queue, as on a full disk, or waiting for its resource could deadlock
   124  a short job ran over its limit and cannot start again
   2    wrong usage, or an invalid configuration file with --config";
 
