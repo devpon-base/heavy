@@ -21,6 +21,9 @@ pub const HEAVY: &str = env!("CARGO_BIN_EXE_heavy");
 /// The script of a job that runs until its test releases it.
 pub const HOLD: &str = "echo running; cat";
 
+/// One extra slot, and no start held back: the load of the machine that runs the tests must not delay a job.
+pub const CONFIG: &str = "extra = 1\noverload = { hold_seconds = 0 }\n";
+
 /// Only a job that hangs gets here: the machine that runs the tests can be very busy.
 const DEADLINE: Duration = Duration::from_secs(60);
 const LOOK_AGAIN: Duration = Duration::from_millis(30);
@@ -91,8 +94,7 @@ impl Limiter {
             fs::create_dir(directory).unwrap();
         }
         limiter.tool("wait-for", WAIT_FOR);
-        // The load of the machine that runs the tests must not delay a start.
-        limiter.configured("overload = { hold_seconds = 0 }\n")
+        limiter.configured(CONFIG)
     }
 
     /// The machine has room for the extra slot, whatever its load is.
@@ -110,6 +112,7 @@ impl Limiter {
         self
     }
 
+    /// Replaces the whole `config.toml`.
     pub fn configured(self, config: &str) -> Self {
         fs::write(self.directory().join("config.toml"), config).unwrap();
         self

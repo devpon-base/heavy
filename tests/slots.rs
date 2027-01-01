@@ -140,7 +140,7 @@ fn the_extra_slot_goes_to_a_short_job_before_an_older_normal_one() {
 
 #[test]
 fn an_overloaded_machine_holds_a_start_for_a_bounded_time() {
-    let always = "overload = { load_per_core = 0, hold_seconds = 1, floor = 0 }\n";
+    let always = "extra = 1\noverload = { load_per_core = 0, hold_seconds = 1, floor = 0 }\n";
     let limiter = Limiter::new(2).configured(always);
     let job = limiter.heavy(&["true"]).expect_exit(0);
     assert!(job.stderr().contains("the machine is overloaded"), "{}", job.stderr());
