@@ -42,8 +42,11 @@ Options:
 
 Queue:
   A normal slot goes to the directory that used the normal slots least in the last hour, unless a
-  job waited for 4 hours. Short jobs run in arrival order. One more job runs while the machine has
-  headroom, and new starts are held for a bounded time while it is overloaded.
+  job waited for 4 hours. Short jobs run in arrival order. New starts are held for a bounded time
+  while the machine is overloaded.
+  Up to 4 more jobs run in extra slots while the machine has room, short jobs first. Each one more
+  needs a lower load, more free memory, more idle cores and no swapping, and they start at least
+  2 seconds apart. No running job is stopped when the room goes away.
   A check that is safe to start twice goes to the short lane without --short when its last run
   passed in half the limit.
 
@@ -60,7 +63,8 @@ Environment:
   HEAVY_DIR             where the locks, queues, log and configuration live (default ~/.agents/heavy)
   HEAVY_SLOTS           base slots, of which the last is kept for short jobs (default 4)
   HEAVY_SHORT_SECONDS   the limit of a short job (default 120)
-  HEAVY_MAX_LOAD        the 1-minute load below which the extra slot opens (default 2 per core)
+  HEAVY_MAX_LOAD        the 1-minute load below which the first extra slot opens (default 2 per
+                        core). 0 closes every extra slot
   HEAVY_MIN_FREE        the free memory percentage from which it opens (default 30)
 
 Exit codes:
