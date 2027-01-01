@@ -1,7 +1,7 @@
 //! Builds the `View` of one look, reading no more of the directory than the waiter's next decision needs.
 
 use std::collections::{BTreeSet, HashSet};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::{Depth, LockState, Store};
 use crate::journal::UsageLog;
@@ -10,12 +10,49 @@ use crate::policy::usage::{Span, seconds_per_directory};
 use crate::policy::{Machine, QueueView, ResourceView, SlotState, View, Waiter};
 use crate::sys;
 
+/// Tick counters are coarse, so a rate is measured over at least this long.
+const SHORTEST_RATE_TIME: Duration = Duration::from_secs(1);
+
 pub struct Observer<'a> {
     store: &'a Store,
     started: Instant,
     log: UsageLog,
     /// Slots whose lock file this process cannot open for writing: it never tries them again.
     pub denied: BTreeSet<SlotIndex>,
+    /// `None` for a process that no rule asks a rate of.
+    rates: Option<Rates>,
+    /// A start time of an extra job that is after now, and when this process first saw it.
+    moved_start: Option<(f64, f64)>,
+}
+
+/// The idle share of the cores and the swap-in rate between two looks of this process.
+#[derive(Default)]
+struct Rates {
+    measured_from: Option<(Instant, sys::Counters)>,
+    idle_share: Option<f64>,
+    swap_in_bytes: Option<f64>,
+}
+
+impl Rates {
+    fn update(&mut self) {
+        let now = Instant::now();
+        if self.measured_from.is_some_and(|(at, _)| now.duration_since(at) < SHORTEST_RATE_TIME) {
+            return;
+        }
+        let counters = sys::counters();
+        (self.idle_share, self.swap_in_bytes) = match (self.measured_from, counters) {
+            (Some((at, before)), Some(after)) => {
+                let all = after.all_ticks.wrapping_sub(before.all_ticks);
+                let idle = after.idle_ticks.wrapping_sub(before.idle_ticks);
+                let swapped_in = after.swap_in_bytes.checked_sub(before.swap_in_bytes);
+                // A counter that wrapped or went back gives no rate until the next look.
+                let idle_share = (all > 0 && idle <= all).then_some(idle as f64 / all as f64);
+                (idle_share, swapped_in.map(|bytes| bytes as f64 / now.duration_since(at).as_secs_f64()))
+            }
+            _ => (None, None),
+        };
+        self.measured_from = counters.map(|counters| (now, counters));
+    }
 }
 
 pub fn epoch_seconds() -> f64 {
@@ -23,8 +60,31 @@ pub fn epoch_seconds() -> f64 {
 }
 
 impl<'a> Observer<'a> {
-    pub fn new(store: &'a Store) -> Self {
-        Self { store, started: Instant::now(), log: UsageLog::new(store.log_path()), denied: BTreeSet::new() }
+    pub fn new(store: &'a Store, measures_rates: bool) -> Self {
+        Self {
+            store,
+            started: Instant::now(),
+            log: UsageLog::new(store.log_path()),
+            denied: BTreeSet::new(),
+            rates: measures_rates.then(Rates::default),
+            moved_start: None,
+        }
+    }
+
+    /// The time the settle rule counts from. A time after now is of a clock that moved: it counts as the
+    /// moment this process first saw it, so it delays a start once and never blocks one.
+    fn last_extra_start(&mut self, now_epoch: f64) -> Option<f64> {
+        let start = self.store.last_extra_start()?;
+        if start <= now_epoch {
+            return Some(start);
+        }
+        match self.moved_start {
+            Some((moved, seen_at)) if moved == start => Some(seen_at.min(now_epoch)),
+            _ => {
+                self.moved_start = Some((start, now_epoch));
+                Some(now_epoch)
+            }
+        }
     }
 
     /// One look for `me`. Every ticket's owner is checked only while a slot is free, which is when a turn is
@@ -104,14 +164,19 @@ impl<'a> Observer<'a> {
             });
             seconds_per_directory(self.log.spans().iter().copied().chain(running).collect(), now_epoch)
         });
-        View {
-            now_epoch,
-            now: self.started.elapsed(),
-            slots,
-            lanes,
-            resources,
-            usage,
-            machine: Machine { load1: sys::load1(), free_percent: sys::free_memory_percent() },
+        if let Some(rates) = &mut self.rates {
+            rates.update();
         }
+        let machine = Machine {
+            load1: sys::load1(),
+            free_percent: sys::free_memory_percent(),
+            idle_share: self.rates.as_ref().and_then(|rates| rates.idle_share),
+            swap_in_bytes: self.rates.as_ref().and_then(|rates| rates.swap_in_bytes),
+        };
+        // Only a start beside another extra job looks at the time of the last one.
+        let an_extra_is_busy =
+            layout.extra().any(|slot| matches!(slots.get(usize::from(slot.0)), Some(SlotState::Busy { .. })));
+        let last_extra_start = if an_extra_is_busy { self.last_extra_start(now_epoch) } else { None };
+        View { now_epoch, now: self.started.elapsed(), slots, lanes, resources, usage, machine, last_extra_start }
     }
 }

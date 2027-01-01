@@ -8,8 +8,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::config::Policy;
 use crate::message::say;
 use crate::model::{DirKey, JobId, Lane, QueueId, ResourceName, SlotIndex, SlotNeed, TicketName};
-use crate::policy::{Decision, Pace, SlotState, TicketStep, Turn, View, Waiter, decide, gate};
-use crate::store::{LockState, Observer, Store, Ticket, clear_holder};
+use crate::policy::{Decision, Machine, Pace, SlotState, TicketStep, Turn, View, Waiter, decide, gate};
+use crate::store::{LockState, Observer, Store, Ticket, clear_holder, write_extra_start};
 use crate::sys;
 
 const FAST_LOOK: Duration = Duration::from_millis(50);
@@ -22,6 +22,8 @@ pub struct Grant {
     pub slot: SlotIndex,
     pub lock: File,
     pub lender: Option<JobId>,
+    /// For an extra slot, how many extra jobs ran when this one started, itself included.
+    pub rank: Option<usize>,
 }
 
 /// Every lock a job runs under. Dropping it clears each file's text, then closes it, which frees the lock.
@@ -44,6 +46,8 @@ pub struct Acquired {
     pub turn: Turn,
     /// Seconds an overloaded machine kept a free slot closed to this job.
     pub held_seconds: f64,
+    /// What the machine read at the look that let this job start.
+    pub machine: Machine,
 }
 
 /// What this process waits for, and how it names itself in the queues.
@@ -102,7 +106,7 @@ pub fn acquire(store: &Store, policy: &Policy, want: &Want) -> io::Result<Acquir
         Ok(())
     };
 
-    let mut observer = Observer::new(store);
+    let mut observer = Observer::new(store, want.slot != SlotNeed::Shared && policy.asks_for_rates());
     let mut told = false;
     let mut held_seconds = 0.0;
     let mut last_look = Instant::now();
@@ -119,7 +123,7 @@ pub fn acquire(store: &Store, policy: &Policy, want: &Want) -> io::Result<Acquir
         let pace = match decide(&view, &me, policy) {
             Decision::Try { loan, slots, turn } => {
                 if let Some((held, turn)) =
-                    take(store, want, lender.filter(|_| loan), &slots, turn, &mut observer.denied)?
+                    take(store, policy, &me, &mut observer, lender.filter(|_| loan), &slots, turn)?
                 {
                     if told {
                         say(&got_message(&held, waited_since.elapsed()));
@@ -135,7 +139,7 @@ pub fn acquire(store: &Store, policy: &Policy, want: &Want) -> io::Result<Acquir
                         }
                         _ => turn,
                     };
-                    return Ok(Acquired { held, turn, held_seconds });
+                    return Ok(Acquired { held, turn, held_seconds, machine: view.machine });
                 }
                 if want.slot != SlotNeed::Shared && lane_ticket.is_none() {
                     publish(&mut me, &mut lane_ticket)?;
@@ -184,42 +188,73 @@ pub fn acquire(store: &Store, policy: &Policy, want: &Want) -> io::Result<Acquir
 /// nothing. A waiter never sleeps while it holds a lock it does not run under.
 fn take(
     store: &Store,
-    want: &Want,
+    policy: &Policy,
+    me: &Waiter,
+    observer: &mut Observer,
     loan_of: Option<JobId>,
     slots: &[SlotIndex],
     turn: Turn,
-    denied: &mut BTreeSet<SlotIndex>,
 ) -> io::Result<Option<(Held, Turn)>> {
     let mut resources = Vec::new();
-    for name in want.wait_for {
+    for name in &me.wait_for {
         match store.take(&store.resource_path(name))? {
             Some(lock) => resources.push((name.clone(), lock)),
             None => return Ok(None),
         }
     }
-    if want.slot == SlotNeed::Shared {
+    if me.slot == SlotNeed::Shared {
         return Ok(Some((Held { grant: None, resources }, Turn::Shared)));
     }
     if let Some((lender, lock)) = loan_of.and_then(|lender| Some((lender, store.borrow(lender)?))) {
         return Ok(Some((
-            Held { grant: Some(Grant { slot: lender.slot, lock, lender: Some(lender) }), resources },
+            Held { grant: Some(Grant { slot: lender.slot, lock, lender: Some(lender), rank: None }), resources },
             Turn::Loan,
         )));
     }
     for slot in slots {
-        match store.take(&store.slot_path(*slot)) {
-            Ok(Some(lock)) => {
+        let taken = if store.layout.extra().any(|extra| extra == *slot) {
+            take_extra(store, policy, me, observer, *slot)
+        } else {
+            store.take(&store.slot_path(*slot)).map(|lock| lock.map(|lock| (lock, None)))
+        };
+        match taken {
+            Ok(Some((lock, rank))) => {
                 store.renew_loan(*slot);
-                return Ok(Some((Held { grant: Some(Grant { slot: *slot, lock, lender: None }), resources }, turn)));
+                let grant = Grant { slot: *slot, lock, lender: None, rank };
+                return Ok(Some((Held { grant: Some(grant), resources }, turn)));
             }
             Ok(None) => {}
             // A sandbox can deny a slot that no job used yet. The others are still there.
             Err(_) => {
-                denied.insert(*slot);
+                observer.denied.insert(*slot);
             }
         }
     }
     Ok(None)
+}
+
+/// Extra jobs start one at a time. Under one lock this looks again at how many run, when the last one started
+/// and what the machine reads, so two waiters that saw the same room cannot both take it.
+fn take_extra(
+    store: &Store,
+    policy: &Policy,
+    me: &Waiter,
+    observer: &mut Observer,
+    slot: SlotIndex,
+) -> io::Result<Option<(File, Option<usize>)>> {
+    // Its holder is between two lines of this function, so a waiter that finds it taken looks again soon.
+    let Some(extras) = store.take(&store.extras_path())? else {
+        return Ok(None);
+    };
+    let view = observer.view(me);
+    if !gate::open_slots(&view, me.lane, policy).contains(&slot) {
+        return Ok(None);
+    }
+    let Some(lock) = store.take(&store.slot_path(slot))? else {
+        return Ok(None);
+    };
+    write_extra_start(&extras, now_ns());
+    Ok(Some((lock, Some(gate::next_rank(&view, policy)))))
 }
 
 fn got_message(held: &Held, waited: Duration) -> String {

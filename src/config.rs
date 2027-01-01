@@ -10,7 +10,8 @@ use crate::model::{Lane, ResourceName, SlotIndex};
 pub const FILE_NAME: &str = "config.toml";
 pub const DEFAULT_DIRECTORY: &str = ".agents/heavy";
 
-/// Which slots exist. The last base slot is kept for the short lane, and extra slots open with headroom.
+/// Which slots exist. The last base slot is kept for the short lane, and extra slots open while the machine
+/// has room.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Layout {
     pub slots: u16,
@@ -54,19 +55,51 @@ pub struct Thresholds {
     pub min_free_percent: f64,
 }
 
+/// The room the machine must have for one more extra job to start.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rank {
+    /// The 1-minute load must be under this.
+    pub max_load: f64,
+    pub min_free_percent: f64,
+    /// The share of all cores that must be idle. Zero asks for none, so it needs no reading.
+    pub min_idle_share: f64,
+    /// Bytes read back from swap per second must be under this. Infinity asks for nothing.
+    pub max_swap_in_bytes: f64,
+}
+
+/// What a job that just started is counted as using before it uses it: the amounts fall in a straight line
+/// from full at its start to zero after `seconds`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Ramp {
+    pub seconds: f64,
+    pub idle_share: f64,
+    pub free_percent: f64,
+}
+
 /// What `policy::decide` needs of the configuration.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Policy {
     pub layout: Layout,
-    /// One entry per extra slot: the limits the machine must meet for one more extra job to start. The rank of
-    /// a start is one more than the extras in use, so the entries can ask for more room as more extras run.
-    pub ranks: Vec<Thresholds>,
+    /// One entry per extra slot. The rank of a start is one more than the extras in use, whatever their
+    /// index, so the entries can ask for more room as more extras run.
+    pub ranks: Vec<Rank>,
+    /// The least time between a start at rank 2 or higher and the last start of any extra: the readings
+    /// need that long to show what the last start costs.
+    pub settle_seconds: f64,
+    pub ramp: Ramp,
     /// New starts are held while the load is at or over `max_load` or free memory is under `min_free_percent`.
     pub overload: Thresholds,
     /// How long a free slot stays closed on an overloaded machine. Zero turns the hold off.
     pub hold_seconds: f64,
     /// The hold applies only while at least this many slots are busy.
     pub hold_floor: u16,
+}
+
+impl Policy {
+    /// Whether a rank has a limit on a rate, which a waiter measures between two of its looks.
+    pub fn asks_for_rates(&self) -> bool {
+        self.ranks.iter().any(|rank| rank.min_idle_share > 0.0 || rank.max_swap_in_bytes.is_finite())
+    }
 }
 
 /// A check that writes only caches and build output, so a stopped one can start again.
@@ -114,16 +147,36 @@ const DEFAULT_RESTARTABLE: [(&str, &str); 6] = [
     (r"swift (build|test)\b", ""),
 ];
 
+/// One rank as the file or the built-in table gives it: the load is per core there.
+#[derive(Clone, Copy)]
+struct FileRank {
+    load_per_core: f64,
+    min_free_percent: f64,
+    min_idle_share: f64,
+    max_swap_in_kib: f64,
+}
+
+/// 100 pages of 16 KiB a second: under it two more jobs slowed the others by 2%, over it by 60% to 90%.
+const SWAP_IN_KIB: f64 = 1600.0;
+const DEFAULT_RANKS: [FileRank; 4] = [
+    FileRank { load_per_core: 2.0, min_free_percent: 30.0, min_idle_share: 0.0, max_swap_in_kib: f64::INFINITY },
+    FileRank { load_per_core: 1.67, min_free_percent: 45.0, min_idle_share: 0.28, max_swap_in_kib: SWAP_IN_KIB },
+    FileRank { load_per_core: 1.33, min_free_percent: 50.0, min_idle_share: 0.33, max_swap_in_kib: SWAP_IN_KIB },
+    FileRank { load_per_core: 1.0, min_free_percent: 55.0, min_idle_share: 0.39, max_swap_in_kib: SWAP_IN_KIB },
+];
+
 /// What the file may set. Every field is optional, and one wrong value rejects the whole file.
 #[derive(Default)]
 struct FileValues {
     slots: Option<u16>,
-    extra: Option<u16>,
+    extra: Option<Vec<FileRank>>,
+    settle_seconds: Option<f64>,
+    ramp_seconds: Option<f64>,
+    ramp_cores: Option<f64>,
+    ramp_memory_percent: Option<f64>,
     short_seconds: Option<f64>,
     wrappers: Option<Vec<String>>,
     never_restart_env: Option<Regex>,
-    headroom_load_per_core: Option<f64>,
-    headroom_min_free_percent: Option<f64>,
     overload_load_per_core: Option<f64>,
     overload_min_free_percent: Option<f64>,
     hold_seconds: Option<f64>,
@@ -166,8 +219,8 @@ pub fn load(file: Option<&str>, env: impl Fn(&str) -> Option<String>, cores: u32
     };
     let env_slots = from_env("HEAVY_SLOTS", "slots", 1.0).map(|number| number.min(f64::from(MAX_SLOTS)) as u16);
     let env_short_seconds = from_env("HEAVY_SHORT_SECONDS", "short_seconds", 0.001);
-    let env_max_load = from_env("HEAVY_MAX_LOAD", "headroom.load", 0.0);
-    let env_min_free = from_env("HEAVY_MIN_FREE", "headroom.min_free_percent", 0.0);
+    let env_max_load = from_env("HEAVY_MAX_LOAD", "extra.1.load", 0.0);
+    let env_min_free = from_env("HEAVY_MIN_FREE", "extra.1.min_free_percent", 0.0);
 
     let mut from_file = |key: &'static str, is_set: bool| {
         if is_set {
@@ -176,11 +229,13 @@ pub fn load(file: Option<&str>, env: impl Fn(&str) -> Option<String>, cores: u32
     };
     from_file("slots", values.slots.is_some());
     from_file("extra", values.extra.is_some());
+    from_file("settle_seconds", values.settle_seconds.is_some());
+    from_file("ramp.seconds", values.ramp_seconds.is_some());
+    from_file("ramp.cores", values.ramp_cores.is_some());
+    from_file("ramp.memory_percent", values.ramp_memory_percent.is_some());
     from_file("short_seconds", values.short_seconds.is_some());
     from_file("wrappers", values.wrappers.is_some());
     from_file("never_restart_env", values.never_restart_env.is_some());
-    from_file("headroom.load", values.headroom_load_per_core.is_some());
-    from_file("headroom.min_free_percent", values.headroom_min_free_percent.is_some());
     from_file("overload.load", values.overload_load_per_core.is_some());
     from_file("overload.min_free_percent", values.overload_min_free_percent.is_some());
     from_file("overload.hold_seconds", values.hold_seconds.is_some());
@@ -200,15 +255,33 @@ pub fn load(file: Option<&str>, env: impl Fn(&str) -> Option<String>, cores: u32
         })
         .collect();
     restartable.extend(values.restartable);
-    let extra = values.extra.unwrap_or(1);
-    let headroom = Thresholds {
-        max_load: env_max_load.unwrap_or(values.headroom_load_per_core.unwrap_or(2.0) * cores),
-        min_free_percent: env_min_free.or(values.headroom_min_free_percent).unwrap_or(30.0),
-    };
+    let mut ranks: Vec<Rank> = values
+        .extra
+        .unwrap_or_else(|| DEFAULT_RANKS.to_vec())
+        .into_iter()
+        .map(|rank| Rank {
+            max_load: rank.load_per_core * cores,
+            min_free_percent: rank.min_free_percent,
+            min_idle_share: rank.min_idle_share,
+            max_swap_in_bytes: rank.max_swap_in_kib * 1024.0,
+        })
+        .collect();
+    // The env sets the first rank only, and a start at a higher rank must meet the lower ranks too, so a
+    // first rank that nothing can meet closes every extra slot.
+    if let Some(first) = ranks.first_mut() {
+        first.max_load = env_max_load.unwrap_or(first.max_load);
+        first.min_free_percent = env_min_free.unwrap_or(first.min_free_percent);
+    }
     let config = Config {
         policy: Policy {
-            layout: Layout { slots: env_slots.or(values.slots).unwrap_or(4), extra },
-            ranks: vec![headroom; usize::from(extra)],
+            layout: Layout { slots: env_slots.or(values.slots).unwrap_or(4), extra: ranks.len() as u16 },
+            ranks,
+            settle_seconds: values.settle_seconds.unwrap_or(2.0),
+            ramp: Ramp {
+                seconds: values.ramp_seconds.unwrap_or(10.0),
+                idle_share: values.ramp_cores.unwrap_or(1.0) / cores,
+                free_percent: values.ramp_memory_percent.unwrap_or(2.0),
+            },
             overload: Thresholds {
                 max_load: values.overload_load_per_core.unwrap_or(4.0) * cores,
                 min_free_percent: values.overload_min_free_percent.unwrap_or(10.0),
@@ -228,7 +301,7 @@ pub fn load(file: Option<&str>, env: impl Fn(&str) -> Option<String>, cores: u32
 }
 
 const MAX_SLOTS: u16 = 64;
-const MAX_EXTRA: u16 = 16;
+const MAX_EXTRA: usize = 16;
 
 fn parse_file(text: &str) -> Result<FileValues, Vec<String>> {
     let mut table =
@@ -238,15 +311,17 @@ fn parse_file(text: &str) -> Result<FileValues, Vec<String>> {
     {
         let mut top = Reader { table: &mut table, path: "", problems: &mut problems };
         values.slots = top.integer("slots", 1, MAX_SLOTS);
-        values.extra = top.integer("extra", 0, MAX_EXTRA);
+        values.settle_seconds = top.number("settle_seconds", 0.0);
         values.short_seconds = top.number("short_seconds", 0.001);
         values.wrappers = top.strings("wrappers");
         values.never_restart_env = top.pattern("never_restart_env");
     }
-    if let Some(mut headroom) = take_table(&mut table, "headroom", &mut problems) {
-        let mut reader = Reader { table: &mut headroom, path: "headroom.", problems: &mut problems };
-        values.headroom_load_per_core = reader.number("load_per_core", 0.0);
-        values.headroom_min_free_percent = reader.number("min_free_percent", 0.0);
+    values.extra = table.remove("extra").and_then(|extra| parse_ranks(extra, &mut problems));
+    if let Some(mut ramp) = take_table(&mut table, "ramp", &mut problems) {
+        let mut reader = Reader { table: &mut ramp, path: "ramp.", problems: &mut problems };
+        values.ramp_seconds = reader.number("seconds", 0.0);
+        values.ramp_cores = reader.number("cores", 0.0);
+        values.ramp_memory_percent = reader.number("memory_percent", 0.0);
         reader.finish();
     }
     if let Some(mut overload) = take_table(&mut table, "overload", &mut problems) {
@@ -254,7 +329,7 @@ fn parse_file(text: &str) -> Result<FileValues, Vec<String>> {
         values.overload_load_per_core = reader.number("load_per_core", 0.0);
         values.overload_min_free_percent = reader.number("min_free_percent", 0.0);
         values.hold_seconds = reader.number("hold_seconds", 0.0);
-        values.hold_floor = reader.integer("floor", 0, MAX_SLOTS + MAX_EXTRA);
+        values.hold_floor = reader.integer("floor", 0, MAX_SLOTS + MAX_EXTRA as u16);
         reader.finish();
     }
     if let Some(resources) = take_table(&mut table, "resource", &mut problems) {
@@ -303,6 +378,47 @@ fn parse_file(text: &str) -> Result<FileValues, Vec<String>> {
     }
     Reader { table: &mut table, path: "", problems: &mut problems }.finish();
     if problems.is_empty() { Ok(values) } else { Err(problems) }
+}
+
+/// `extra` is a count, which takes that many ranks from the start of the built-in table, or `[[extra]]`
+/// entries, one per rank, each with its own limits.
+fn parse_ranks(extra: toml::Value, problems: &mut Vec<String>) -> Option<Vec<FileRank>> {
+    let entries = match extra {
+        toml::Value::Integer(count) => {
+            let ranks = usize::try_from(count).ok().and_then(|count| DEFAULT_RANKS.get(..count));
+            if ranks.is_none() {
+                let most = DEFAULT_RANKS.len();
+                problems.push(format!("extra must be a whole number from 0 to {most}, or [[extra]] entries"));
+            }
+            return ranks.map(<[FileRank]>::to_vec);
+        }
+        toml::Value::Array(entries) if entries.len() <= MAX_EXTRA => entries,
+        _ => {
+            problems.push(format!("extra must be a whole number or at most {MAX_EXTRA} [[extra]] entries"));
+            return None;
+        }
+    };
+    let mut ranks = Vec::new();
+    for (index, entry) in entries.into_iter().enumerate() {
+        let path = format!("extra[{index}].");
+        let toml::Value::Table(mut entry) = entry else {
+            problems.push(format!("extra[{index}] must be a table"));
+            continue;
+        };
+        let mut reader = Reader { table: &mut entry, path: &path, problems };
+        let load_per_core = reader.number("load_per_core", 0.0);
+        let min_free_percent = reader.number("min_free_percent", 0.0);
+        let min_idle_share = reader.number("min_idle_share", 0.0).unwrap_or(0.0);
+        let max_swap_in_kib = reader.number("max_swap_in_kib_per_second", 0.0).unwrap_or(f64::INFINITY);
+        reader.finish();
+        match (load_per_core, min_free_percent) {
+            (Some(load_per_core), Some(min_free_percent)) => {
+                ranks.push(FileRank { load_per_core, min_free_percent, min_idle_share, max_swap_in_kib });
+            }
+            _ => problems.push(format!("{path}load_per_core and {path}min_free_percent must both be set")),
+        }
+    }
+    Some(ranks)
 }
 
 fn take_table(table: &mut toml::Table, key: &str, problems: &mut Vec<String>) -> Option<toml::Table> {
@@ -374,7 +490,7 @@ impl Loaded {
         let config = &self.config;
         let policy = &config.policy;
         let mut out = String::new();
-        let mut line = |key: &'static str, value: String, source: Source| {
+        let mut line = |key: &str, value: String, source: Source| {
             let source = match source {
                 Source::Default => "default".to_owned(),
                 Source::File => FILE_NAME.to_owned(),
@@ -385,13 +501,32 @@ impl Loaded {
         let source = |key: &str| self.sources.get(key).copied().unwrap_or(Source::Default);
         line("dir", directory.to_owned(), directory_source);
         line("slots", policy.layout.slots.to_string(), source("slots"));
-        line("extra", policy.layout.extra.to_string(), source("extra"));
         line("short_seconds", config.short_seconds.to_string(), source("short_seconds"));
         line("wrappers", format!("{:?}", config.wrappers), source("wrappers"));
         line("never_restart_env", format!("{:?}", config.never_restart_env.as_str()), source("never_restart_env"));
-        let headroom = policy.ranks.first().copied().unwrap_or(Thresholds { max_load: 0.0, min_free_percent: 0.0 });
-        line("headroom.load", headroom.max_load.to_string(), source("headroom.load"));
-        line("headroom.min_free_percent", headroom.min_free_percent.to_string(), source("headroom.min_free_percent"));
+        if policy.ranks.is_empty() {
+            line("extra", "[]".to_owned(), source("extra"));
+        }
+        for (index, rank) in policy.ranks.iter().enumerate() {
+            let number = index + 1;
+            let from_env = |key: &str| match self.sources.get(format!("extra.{number}.{key}").as_str()) {
+                Some(Source::Env(name)) => format!(" ({name})"),
+                _ => String::new(),
+            };
+            let mut limits = format!("load under {}{}", rank.max_load, from_env("load"));
+            let _ = write!(limits, ", memory free at least {}%{}", rank.min_free_percent, from_env("min_free_percent"));
+            if rank.min_idle_share > 0.0 {
+                let _ = write!(limits, ", idle cores at least {}", rank.min_idle_share);
+            }
+            if rank.max_swap_in_bytes.is_finite() {
+                let _ = write!(limits, ", swap-ins under {} KiB/s", rank.max_swap_in_bytes / 1024.0);
+            }
+            line(&format!("extra.{number}"), limits, source("extra"));
+        }
+        line("settle_seconds", policy.settle_seconds.to_string(), source("settle_seconds"));
+        line("ramp.seconds", policy.ramp.seconds.to_string(), source("ramp.seconds"));
+        line("ramp.idle_share", policy.ramp.idle_share.to_string(), source("ramp.cores"));
+        line("ramp.memory_percent", policy.ramp.free_percent.to_string(), source("ramp.memory_percent"));
         line("overload.load", policy.overload.max_load.to_string(), source("overload.load"));
         line(
             "overload.min_free_percent",
@@ -446,8 +581,14 @@ mod tests {
     fn defaults_hold_without_a_file() {
         let loaded = load(None, no_env, 18);
         let policy = loaded.config.policy;
-        assert_eq!(policy.layout, Layout { slots: 4, extra: 1 });
-        assert_eq!(policy.ranks, [Thresholds { max_load: 36.0, min_free_percent: 30.0 }]);
+        assert_eq!(policy.layout, Layout { slots: 4, extra: 4 });
+        let first =
+            Rank { max_load: 36.0, min_free_percent: 30.0, min_idle_share: 0.0, max_swap_in_bytes: f64::INFINITY };
+        let last =
+            Rank { max_load: 18.0, min_free_percent: 55.0, min_idle_share: 0.39, max_swap_in_bytes: 1_638_400.0 };
+        assert_eq!((policy.ranks[0], policy.ranks[3]), (first, last));
+        assert_eq!(policy.settle_seconds, 2.0);
+        assert_eq!(policy.ramp, Ramp { seconds: 10.0, idle_share: 1.0 / 18.0, free_percent: 2.0 });
         assert_eq!(policy.overload, Thresholds { max_load: 72.0, min_free_percent: 10.0 });
         assert_eq!((policy.hold_seconds, policy.hold_floor, loaded.config.short_seconds), (30.0, 2, 120.0));
         assert_eq!(loaded.config.resources.len(), 1);
@@ -456,7 +597,7 @@ mod tests {
 
     #[test]
     fn the_env_wins_over_the_file_and_the_load_limit_of_the_env_is_absolute() {
-        let file = "slots = 6\nshort_seconds = 60\nheadroom = { load_per_core = 1.5, min_free_percent = 20 }\n";
+        let file = "slots = 6\nshort_seconds = 60\nextra = [{ load_per_core = 1.5, min_free_percent = 20 }]\n";
         let env = |name: &str| match name {
             "HEAVY_SLOTS" => Some("2".to_owned()),
             "HEAVY_MAX_LOAD" => Some("1e9".to_owned()),
@@ -465,13 +606,16 @@ mod tests {
         };
         let loaded = load(Some(file), env, 4);
         assert_eq!(loaded.config.policy.layout.slots, 2);
-        assert_eq!(loaded.config.policy.ranks, [Thresholds { max_load: 1e9, min_free_percent: 101.0 }]);
+        let ranks = &loaded.config.policy.ranks;
+        assert_eq!((ranks.len(), ranks[0].max_load, ranks[0].min_free_percent), (1, 1e9, 101.0));
         assert_eq!(loaded.config.short_seconds, 60.0);
         let text = loaded.describe("/tmp/h", Source::Env("HEAVY_DIR"));
         assert!(
             text.contains("slots = 2  (HEAVY_SLOTS)") && text.contains("short_seconds = 60  (config.toml)"),
             "{text}"
         );
+        let rank = "extra.1 = load under 1000000000 (HEAVY_MAX_LOAD), memory free at least 101% (HEAVY_MIN_FREE)";
+        assert!(text.contains(rank), "{text}");
         assert_eq!(load(Some(file), no_env, 4).config.policy.ranks[0].max_load, 6.0);
     }
 
@@ -490,9 +634,38 @@ mod tests {
     }
 
     #[test]
+    fn extra_is_a_count_of_built_in_ranks_or_a_table_of_its_own() {
+        let ranks = |file: &str| load(Some(file), no_env, 10).config.policy.ranks;
+        assert!(ranks("extra = 0").is_empty() && ranks("extra = []").is_empty());
+        assert_eq!(ranks("extra = 2"), load(None, no_env, 10).config.policy.ranks[..2]);
+        let own = ranks(
+            "[[extra]]\nload_per_core = 1\nmin_free_percent = 40\n\
+             [[extra]]\nload_per_core = 0.5\nmin_free_percent = 60\nmin_idle_share = 0.5\nmax_swap_in_kib_per_second = 8\n",
+        );
+        let first =
+            Rank { max_load: 10.0, min_free_percent: 40.0, min_idle_share: 0.0, max_swap_in_bytes: f64::INFINITY };
+        let second = Rank { max_load: 5.0, min_free_percent: 60.0, min_idle_share: 0.5, max_swap_in_bytes: 8192.0 };
+        assert_eq!(own, [first, second]);
+        for wrong in
+            ["extra = 5", "extra = -1", "extra = 'two'", "[[extra]]\nload_per_core = 1\n", "[[extra]]\nlaod = 1\n"]
+        {
+            assert!(!load(Some(wrong), no_env, 10).file_is_valid, "{wrong}");
+        }
+    }
+
+    #[test]
+    fn the_env_sets_the_first_rank_only() {
+        let env = |name: &str| (name == "HEAVY_MAX_LOAD").then(|| "0".to_owned());
+        let ranks = load(None, env, 10).config.policy.ranks;
+        assert_eq!((ranks[0].max_load, ranks[1].max_load), (0.0, 16.7));
+    }
+
+    #[test]
     fn a_file_adds_resources_and_restartable_checks_to_the_built_in_ones() {
         let file = r#"
             extra = 2
+            settle_seconds = 5
+            ramp = { seconds = 20, cores = 2, memory_percent = 3 }
             overload = { load_per_core = 3, min_free_percent = 15, hold_seconds = 0, floor = 1 }
             [resource.ios-simulator]
             match = ["simctl", "XCodeBuild"]
@@ -506,6 +679,8 @@ mod tests {
         assert!(loaded.problems.is_empty(), "{:?}", loaded.problems);
         let config = loaded.config;
         assert_eq!((config.policy.layout.extra, config.policy.ranks.len()), (2, 2));
+        assert_eq!(config.policy.settle_seconds, 5.0);
+        assert_eq!(config.policy.ramp, Ramp { seconds: 20.0, idle_share: 0.2, free_percent: 3.0 });
         assert_eq!(config.policy.overload, Thresholds { max_load: 30.0, min_free_percent: 15.0 });
         assert_eq!((config.policy.hold_seconds, config.policy.hold_floor), (0.0, 1));
         let matches: Vec<_> = config.resources.iter().map(|(name, matches)| (name.as_str(), matches.clone())).collect();
@@ -515,14 +690,12 @@ mod tests {
 
     #[test]
     fn one_wrong_value_rejects_the_whole_file_and_names_every_problem() {
-        let file = "slots = 0\nshrot_seconds = 5\nextra = 3\n[resource.Bad_Name]\nmatch = 1\n[headroom]\nload = 1\n";
+        let file = "slots = 0\nshrot_seconds = 5\nextra = 3\n[resource.Bad_Name]\nmatch = 1\n[ramp]\nload = 1\n";
         let loaded = load(Some(file), no_env, 4);
         assert!(!loaded.file_is_valid);
-        assert_eq!(loaded.config.policy.layout, Layout { slots: 4, extra: 1 });
+        assert_eq!(loaded.config.policy.layout, Layout { slots: 4, extra: 4 });
         let problems = loaded.problems.join("\n");
-        for part in
-            ["slots must be", "shrot_seconds is not a known key", "Bad_Name", "headroom.load is not a known key"]
-        {
+        for part in ["slots must be", "shrot_seconds is not a known key", "Bad_Name", "ramp.load is not a known key"] {
             assert!(problems.contains(part), "{part}: {problems}");
         }
     }

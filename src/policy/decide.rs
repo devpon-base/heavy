@@ -106,7 +106,7 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet, HashMap};
 
     use super::*;
-    use crate::config::{Layout, Thresholds};
+    use crate::config::{Layout, Ramp, Rank, Thresholds};
     use crate::model::{DirKey, JobId, ResourceName, StartId};
     use crate::policy::{Machine, ResourceView, TicketView};
 
@@ -116,7 +116,14 @@ mod tests {
     fn policy(slots: u16) -> Policy {
         Policy {
             layout: Layout { slots, extra: 1 },
-            ranks: vec![Thresholds { max_load: 8.0, min_free_percent: 30.0 }],
+            ranks: vec![Rank {
+                max_load: 8.0,
+                min_free_percent: 30.0,
+                min_idle_share: 0.0,
+                max_swap_in_bytes: f64::INFINITY,
+            }],
+            settle_seconds: 2.0,
+            ramp: Ramp { seconds: 10.0, idle_share: 0.1, free_percent: 2.0 },
             overload: Thresholds { max_load: 16.0, min_free_percent: 10.0 },
             hold_seconds: 30.0,
             hold_floor: 2,
@@ -145,7 +152,8 @@ mod tests {
             lanes: [QueueView::Listed(Vec::new()), QueueView::Listed(Vec::new())],
             resources: BTreeMap::new(),
             usage: Some(HashMap::new()),
-            machine: Machine { load1: Some(10.0), free_percent: Some(50.0) },
+            machine: Machine { load1: Some(10.0), free_percent: Some(50.0), ..Machine::default() },
+            last_extra_start: None,
         }
     }
 
@@ -297,9 +305,10 @@ mod tests {
             look(&view, &mut waiter(Lane::Normal, Some(&normal)), &policy),
             Decision::Try { loan: false, slots: slots(&[4]), turn: Turn::LeastUsed }
         );
-        for machine in
-            [Machine { load1: Some(1.0), free_percent: Some(29.0) }, Machine { load1: None, free_percent: Some(90.0) }]
-        {
+        for machine in [
+            Machine { load1: Some(1.0), free_percent: Some(29.0), ..Machine::default() },
+            Machine { load1: None, free_percent: Some(90.0), ..Machine::default() },
+        ] {
             view.machine = machine;
             assert_eq!(
                 look(&view, &mut waiter(Lane::Normal, Some(&normal)), &policy),
@@ -355,7 +364,7 @@ mod tests {
         view.machine.free_percent = Some(10.0);
         assert_eq!(look(&view, &mut me, &policy(4)), take);
 
-        view.machine = Machine { load1: Some(99.0), free_percent: None };
+        view.machine = Machine { load1: Some(99.0), free_percent: None, ..Machine::default() };
         let off = Policy { hold_seconds: 0.0, ..policy(4) };
         assert_eq!(look(&view, &mut waiter(Lane::Normal, Some(&mine)), &off), take);
         view.slots = vec![SlotState::Free, busy(), SlotState::Free, SlotState::Free, SlotState::Free];

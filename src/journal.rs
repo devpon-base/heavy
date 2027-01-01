@@ -44,6 +44,11 @@ pub struct Row<'a> {
     pub peak_rss_mb: f64,
     pub held_seconds: f64,
     pub turn: &'a str,
+    /// For a job in an extra slot: how many extra jobs ran when it started, itself included.
+    pub rank: Option<usize>,
+    /// The idle share of the cores and the bytes swapped in per second at the look that let it start.
+    pub idle_share: Option<f64>,
+    pub swap_in_bytes: Option<f64>,
 }
 
 fn tenths(number: f64) -> f64 {
@@ -92,6 +97,15 @@ impl Row<'_> {
         }
         if self.held_seconds > 0.0 {
             put("hold", json!(tenths(self.held_seconds)));
+        }
+        if let Some(rank) = self.rank {
+            put("rank", json!(rank));
+        }
+        if let Some(idle_share) = self.idle_share {
+            put("idle", json!((idle_share * 100.0).round() / 100.0));
+        }
+        if let Some(swap_in_bytes) = self.swap_in_bytes {
+            put("swapin", json!(swap_in_bytes.round() as i64));
         }
         Value::Object(row).to_string()
     }
@@ -286,7 +300,9 @@ mod tests {
         ] {
             assert_eq!(read[key], expected, "{key} in {line}");
         }
-        assert!(read.get("res").is_none() && read.get("skip").is_none() && read.get("hold").is_none(), "{line}");
+        for absent in ["res", "skip", "hold", "rank", "idle", "swapin"] {
+            assert!(read.get(absent).is_none(), "{absent} in {line}");
+        }
         let span = Span::from_log_line(line.as_bytes()).unwrap();
         assert_eq!((span.end, span.slot), (1_700_000_057.0, 2));
     }
@@ -300,10 +316,15 @@ mod tests {
             resources: vec!["unity", "ios-simulator"],
             skipped: vec!["gpu"],
             held_seconds: 30.04,
+            rank: Some(2),
+            idle_share: Some(0.456),
+            swap_in_bytes: Some(1234.5),
             ..row()
         };
         let line = full.encode(1_700_000_056.9);
-        assert!(line.len() < 400, "{} bytes: {line}", line.len());
+        assert!(line.len() < 440, "{} bytes: {line}", line.len());
+        let read: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!((&read["rank"], &read["idle"], &read["swapin"]), (&json!(2), &json!(0.46), &json!(1235)));
         let read: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(
             (&read["res"], &read["skip"], &read["hold"]),

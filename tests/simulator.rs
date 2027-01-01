@@ -2,15 +2,16 @@
 //!
 //! Some actors follow the rules of this version, through `policy::decide`. The others follow the rules of the
 //! first version of heavy, which can share a directory with this one: it counts looks instead of time, looks
-//! once a second, never holds a start, and takes a resource only in the normal lane. Every schedule must end
-//! with each live job run, and no slot may stay free for long while a job that can use it waits.
+//! once a second, never holds a start, takes a resource only in the normal lane, and knows one extra slot.
+//! Every schedule must end with each live job run, no slot may stay free for long while a job that can use it
+//! waits, and no extra job of this version may start beside another within the settle time of the last one.
 //!
 //! `HEAVY_SIM_SCHEDULES` sets how many schedules run (default 300).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use heavy::config::{Layout, Policy, Thresholds};
+use heavy::config::{Layout, Policy, Ramp, Rank, Thresholds};
 use heavy::model::{DirKey, JobId, Lane, ResourceName, SlotIndex, SlotNeed, StartId, TicketName};
 use heavy::policy::usage::{Span, seconds_per_directory};
 use heavy::policy::{
@@ -22,6 +23,8 @@ const TICK: Duration = Duration::from_millis(50);
 const SLOW_LOOK: Duration = Duration::from_secs(1);
 const EPOCH: f64 = 2_000_000_000.0;
 const HOLD_SECONDS: f64 = 3.0;
+const SETTLE_SECONDS: f64 = 2.0;
+const EXTRAS: u16 = 4;
 /// A waiter that is not next looks once a second, sees the slot free for 8.5 s, then takes it at its next
 /// look. An overloaded machine adds its hold, which can begin up to the hold's length after the slot came free.
 const LONGEST_IDLE: Duration = Duration::from_millis(10_500 + 2 * (HOLD_SECONDS * 1000.0) as u64);
@@ -99,6 +102,8 @@ struct World {
     finished: Vec<Span>,
     machine: Machine,
     actors: Vec<Actor>,
+    /// What a job of this version wrote when it last started in an extra slot.
+    last_extra_start: Option<f64>,
 }
 
 /// What an actor does after a look. It is applied after every actor of the tick has looked, so looks are stale.
@@ -134,11 +139,14 @@ impl World {
                 job: Some(JobId {
                     slot: SlotIndex(index as u16),
                     pid: self.actors[*holder].me.pid,
-                    start: Some(StartId(1)),
+                    start: self.start_of(*holder),
                 }),
                 dir: Some(self.actors[*holder].directory),
             },
         };
+        // A waiter measures rates between two looks at least a second apart, so a newcomer has none.
+        let has_rates = self.now.saturating_sub(actor.arrives) >= SLOW_LOOK;
+        let rates = if has_rates { (self.machine.idle_share, self.machine.swap_in_bytes) } else { (None, None) };
         let line = |name: &ResourceName| {
             (
                 name.clone(),
@@ -152,8 +160,32 @@ impl World {
             lanes: [self.tickets(&self.lanes[0]), self.tickets(&self.lanes[1])],
             resources: actor.me.wait_for.iter().map(line).collect(),
             usage: Some(seconds_per_directory(self.finished.iter().copied().chain(running).collect(), now_epoch)),
-            machine: self.machine,
+            machine: Machine { idle_share: rates.0, swap_in_bytes: rates.1, ..self.machine },
+            last_extra_start: self.last_extra_start,
         }
+    }
+
+    fn start_of(&self, holder: usize) -> Option<StartId> {
+        match self.actors[holder].state {
+            State::Running { since, .. } => Some(StartId(((EPOCH + since.as_secs_f64()) * 1e9) as u64)),
+            _ => None,
+        }
+    }
+
+    /// The slots the first version counts as open: it knows one extra slot, and only the limits of the first
+    /// rank, whatever else runs.
+    fn open_to_the_first_version(&self, view: &View, lane: Lane) -> Vec<SlotIndex> {
+        let layout = self.policy.layout;
+        let only_base = Policy { layout: Layout { extra: 0, ..layout }, ranks: Vec::new(), ..self.policy.clone() };
+        let mut open = gate::open_slots(view, lane, &only_base);
+        let first = self.policy.ranks[0];
+        let has_room = view.machine.load1.is_some_and(|load| load < first.max_load)
+            && view.machine.free_percent.is_some_and(|free| free >= first.min_free_percent);
+        let short_waits = view.lanes[layout.queue_of(Lane::Short) as usize].is_waited_for();
+        if has_room && (layout.queue_of(lane) == layout.queue_of(Lane::Short) || !short_waits) {
+            open.push(SlotIndex(layout.slots));
+        }
+        open
     }
 
     /// The rules of this version: the decision is `policy::decide`, and this mirrors the loop around it.
@@ -182,6 +214,7 @@ impl World {
     fn look_with_the_first_rules(&mut self, index: usize) -> Step {
         let view = self.view_for(&self.actors[index]);
         let layout = self.policy.layout;
+        let open = self.open_to_the_first_version(&view, self.actors[index].me.lane);
         let actor = &mut self.actors[index];
         actor.next_look = view.now + SLOW_LOOK;
         let is_free = |slot: &SlotIndex| view.slots[usize::from(slot.0)] == SlotState::Free;
@@ -193,7 +226,6 @@ impl World {
         if !line_is_mine {
             return if actor.me.lane_ticket.is_some() { Step::Withdraw } else { Step::Nothing };
         }
-        let open = gate::open_slots(&view, actor.me.lane, &self.policy);
         let tickets = view.lanes[layout.queue_of(actor.me.lane) as usize].tickets();
         let head = tickets.first().map(|ticket| &ticket.name);
         let mine = actor.me.lane_ticket.as_ref();
@@ -235,7 +267,7 @@ impl World {
                 let resources_are_free =
                     self.actors[index].me.wait_for.iter().all(|name| self.resources[name].is_none());
                 let free_slot = slots.into_iter().find(|slot| self.slots[usize::from(slot.0)].is_none());
-                match free_slot.filter(|_| resources_are_free) {
+                match free_slot.filter(|slot| resources_are_free && self.may_still_take(index, *slot)) {
                     Some(slot) => self.start(index, slot),
                     // All or nothing: a waiter never keeps a lock it does not run under.
                     None if self.actors[index].me.lane_ticket.is_none() => self.publish(index),
@@ -243,6 +275,27 @@ impl World {
                 }
             }
         }
+    }
+
+    /// What `acquire` does under the lock of the extra slots: a waiter of this version looks again before it
+    /// takes one, then notes the time. The first version takes its one extra slot as it takes any other.
+    fn may_still_take(&mut self, index: usize, slot: SlotIndex) -> bool {
+        let is_extra = slot.0 >= self.policy.layout.slots;
+        if !is_extra || self.actors[index].rules == Rules::First {
+            return true;
+        }
+        let view = self.view_for(&self.actors[index]);
+        if !gate::open_slots(&view, self.actors[index].me.lane, &self.policy).contains(&slot) {
+            return false;
+        }
+        let since_last = self.last_extra_start.map(|last| view.now_epoch - last);
+        let beside_another = gate::next_rank(&view, &self.policy) > 1;
+        assert!(
+            !beside_another || since_last.is_none_or(|seconds| seconds >= SETTLE_SECONDS),
+            "an extra job started {since_last:?} s after the last one, beside another"
+        );
+        self.last_extra_start = Some(view.now_epoch);
+        true
     }
 
     fn queue_of(&self, index: usize) -> usize {
@@ -373,8 +426,17 @@ fn schedule(seed: u64) {
     let mut random = Random(seed);
     let slots = [1, 2, 3, 4][random.below(4) as usize];
     let policy = Policy {
-        layout: Layout { slots, extra: 1 },
-        ranks: vec![Thresholds { max_load: 8.0, min_free_percent: 30.0 }],
+        layout: Layout { slots, extra: EXTRAS },
+        ranks: (0..EXTRAS)
+            .map(|rank| Rank {
+                max_load: 8.0 - f64::from(rank),
+                min_free_percent: 30.0,
+                min_idle_share: if rank == 0 { 0.0 } else { 0.3 },
+                max_swap_in_bytes: f64::INFINITY,
+            })
+            .collect(),
+        settle_seconds: SETTLE_SECONDS,
+        ramp: Ramp { seconds: 10.0, idle_share: 0.1, free_percent: 2.0 },
         overload: Thresholds { max_load: 16.0, min_free_percent: 10.0 },
         hold_seconds: HOLD_SECONDS,
         hold_floor: 2,
@@ -386,13 +448,19 @@ fn schedule(seed: u64) {
     let mut world = World {
         policy,
         now: Duration::ZERO,
-        slots: vec![None; usize::from(slots) + 1],
-        free_since: vec![Duration::ZERO; usize::from(slots) + 1],
+        slots: vec![None; usize::from(slots + EXTRAS)],
+        free_since: vec![Duration::ZERO; usize::from(slots + EXTRAS)],
         resources: BTreeMap::from([(unity.clone(), None)]),
         lanes: [BTreeMap::new(), BTreeMap::new()],
         lines: BTreeMap::from([(unity.clone(), BTreeMap::new())]),
         finished: Vec::new(),
-        machine: Machine { load1: Some(4.0), free_percent: Some(50.0) },
+        machine: Machine {
+            load1: Some(4.0),
+            free_percent: Some(50.0),
+            idle_share: Some(0.5),
+            swap_in_bytes: Some(0.0),
+        },
+        last_extra_start: None,
         actors: (0..count).map(|number| actor(&mut random, number, mixed, arrivals_end, &unity)).collect(),
     };
     // A stopped waiter makes the idle check's "waited the whole time" false, so such schedules only check that
@@ -404,6 +472,7 @@ fn schedule(seed: u64) {
         if random.chance(2) {
             // Headroom, neither, or overload: each for a while.
             world.machine.load1 = Some([4.0, 12.0, 40.0][random.below(3) as usize]);
+            world.machine.idle_share = Some([0.6, 0.35, 0.1][random.below(3) as usize]);
         }
         for index in 0..world.actors.len() {
             let now = world.now;

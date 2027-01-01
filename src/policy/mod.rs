@@ -28,6 +28,8 @@ pub struct View {
     /// Seconds of normal slot per directory in the last hour. `None` when the log cannot be read.
     pub usage: Option<HashMap<DirKey, f64>>,
     pub machine: Machine,
+    /// When the last job in an extra slot started, in seconds since the epoch and never after `now_epoch`.
+    pub last_extra_start: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -87,6 +89,10 @@ pub struct ResourceView {
 pub struct Machine {
     pub load1: Option<f64>,
     pub free_percent: Option<f64>,
+    /// The share of all cores that was idle since this waiter's look before. A newcomer has none.
+    pub idle_share: Option<f64>,
+    /// Bytes read back from swap per second over the same time.
+    pub swap_in_bytes: Option<f64>,
 }
 
 /// Since when this waiter has seen a slot free at every look, and since when the slot was open to it.

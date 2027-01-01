@@ -144,7 +144,7 @@ impl Job<'_> {
             directory: DirKey::of(request.directory_name.as_bytes()),
             tree_hidden: self.nesting.tree_hidden,
         };
-        let Acquired { held, turn, held_seconds } = match acquire(store, &config.policy, &want) {
+        let Acquired { held, turn, held_seconds, machine } = match acquire(store, &config.policy, &want) {
             Ok(acquired) => acquired,
             Err(error) => {
                 say(&format!("cannot queue in {}: {error}", store.directory().display()));
@@ -213,6 +213,7 @@ impl Job<'_> {
             (None, Place::Shares { holder }) => holder.slot.0,
             (None, _) => 0,
         };
+        let rank = held.grant.as_ref().and_then(|grant| grant.rank);
         drop(held);
         let words = classify::lossy_words(&request.argv);
         let row = Row {
@@ -236,6 +237,9 @@ impl Job<'_> {
             peak_rss_mb: exit.peak_rss_mb,
             held_seconds,
             turn: turn.name(),
+            rank,
+            idle_share: machine.idle_share,
+            swap_in_bytes: machine.swap_in_bytes,
         };
         // A log that cannot be written must not cost the job its exit code.
         let _ = journal::append(&store.log_path(), &row.encode(epoch_seconds()));

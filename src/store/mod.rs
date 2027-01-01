@@ -58,6 +58,18 @@ impl Store {
         self.directory.join(format!("slot-{slot}.lock.loan"))
     }
 
+    /// The file whose lock lets one extra job start at a time, and whose text says when the last one did.
+    /// No resource can have this name.
+    pub fn extras_path(&self) -> PathBuf {
+        self.directory.join("slot-extra.lock")
+    }
+
+    /// When the last job in an extra slot started, in seconds since the epoch.
+    pub fn last_extra_start(&self) -> Option<f64> {
+        let text = fs::read_to_string(self.extras_path()).ok()?;
+        Some(text.trim().parse::<u64>().ok()? as f64 / 1e9)
+    }
+
     pub fn resource_path(&self, name: &ResourceName) -> PathBuf {
         self.directory.join(format!("{name}.lock"))
     }
@@ -175,6 +187,12 @@ pub fn write_holder(lock: &File, text: &str) -> io::Result<Option<HolderText>> {
     lock.set_len(0)?;
     lock.write_all_at(text.as_bytes(), 0)?;
     Ok(HolderText::parse(&left))
+}
+
+/// Notes the start of a job in an extra slot, under the lock of `extras_path`. The text has one length, so a
+/// reader never sees part of an older, longer one.
+pub fn write_extra_start(lock: &File, start_ns: u64) {
+    let _ = lock.write_all_at(format!("{start_ns:020}\n").as_bytes(), 0);
 }
 
 /// Clears the holder's text, so the next holder does not take this job for a killed one.
