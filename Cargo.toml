@@ -1,0 +1,25 @@
+[package]
+name = "heavy"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Run test suites and builds in a few machine-wide slots, so many agents can share one machine"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/devpon-base/heavy"
+keywords = ["cli", "queue", "scheduler", "agents", "ci"]
+categories = ["command-line-utilities", "development-tools"]
+exclude = ["harness/", ".github/"]
+
+[dependencies]
+crc32fast = "1"
+libc = "0.2"
+regex-lite = "0.1"
+serde_json = "1"
+sha2 = "0.10"
+toml = "0.9"
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
