@@ -37,7 +37,7 @@ Options:
                     A command or script that holds a configured match string needs no flag, and
                     neither does a script with a line `heavy: resource=NAME`.
   --status          The state of each slot, then each queue and each resource in use.
-  --report [days]   Waits and run times per lane and per resource (default 7 days).
+  --report [days]   Waits and run times per lane, and waits per resource (default 7 days).
   --config          The values in force and where each comes from. Exits 2 when the file is invalid.
 
 Queue:
@@ -88,9 +88,13 @@ fn text_of(word: &OsString) -> Option<&str> {
 /// assert_eq!(command, Command::Run { lane: Lane::Short, resources: vec![], argv: vec!["go".into(), "test".into()] });
 /// ```
 pub fn parse(args: Vec<OsString>) -> Result<Command, String> {
+    let alone = |command: Command, name: &str| match args.len() {
+        1 => Ok(command),
+        _ => Err(format!("{name} takes nothing after it")),
+    };
     match args.first().and_then(text_of) {
-        Some("--status") => return Ok(Command::Status),
-        Some("--config") => return Ok(Command::Config),
+        Some("--status") => return alone(Command::Status, "--status"),
+        Some("--config") => return alone(Command::Config, "--config"),
         Some("--version" | "-V") => return Ok(Command::Version),
         Some("--help" | "-h") => return Ok(Command::Help),
         Some("--report") => {
@@ -201,6 +205,7 @@ mod tests {
             &["--report", "soon"],
             &["--report", "1", "2"],
             &["--report", "-1"],
+            &["--status", "true"],
         ] {
             assert!(parsed(args).is_err(), "{args:?}");
         }

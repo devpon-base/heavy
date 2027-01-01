@@ -53,23 +53,18 @@ pub fn run(context: &Context, request: &Request) -> i32 {
         context.directory.map(|directory| classify::command_key(directory, &request.argv, context.files).to_string());
     let mut first = true;
     loop {
-        let (slot, wait_for, may_wait, skipped) = match Plan::of(&request.needs, &nesting) {
-            Plan::Exec { skipped } => {
-                warn_of_skipped(&skipped);
-                return exec(request);
-            }
-            Plan::Supervise { slot, wait_for, may_wait, skipped } => (slot, wait_for, may_wait, skipped),
+        let (slot, wait_for, may_wait) = match Plan::of(&request.needs, &nesting) {
+            Plan::Exec => return exec(request),
+            Plan::Supervise { slot, wait_for, may_wait } => (slot, wait_for, may_wait),
         };
-        if first {
-            warn_of_skipped(&skipped);
-            if context.config.auto_short
-                && lane == Lane::Normal
-                && slot != SlotNeed::Shared
-                && is_known_short(context, request, key.as_deref(), &nesting)
-            {
-                say("its last run was short, so it goes to the short lane");
-                lane = Lane::Short;
-            }
+        if first
+            && context.config.auto_short
+            && lane == Lane::Normal
+            && slot != SlotNeed::Shared
+            && is_known_short(context, request, key.as_deref(), &nesting)
+        {
+            say("its last run was short, so it goes to the short lane");
+            lane = Lane::Short;
         }
         first = false;
         let job = Job {
@@ -81,7 +76,6 @@ pub fn run(context: &Context, request: &Request) -> i32 {
             slot,
             wait_for: &wait_for,
             may_wait,
-            skipped: &skipped,
         };
         match job.run_once() {
             Outcome::Done(code) => return code,
@@ -90,13 +84,6 @@ pub fn run(context: &Context, request: &Request) -> i32 {
                 nesting = place::locate(context.store, &context.inherited, &request.needs, configured());
             }
         }
-    }
-}
-
-fn warn_of_skipped(skipped: &BTreeSet<ResourceName>) {
-    if !skipped.is_empty() {
-        let names = names(skipped).join(" and ");
-        say(&format!("not waiting for {names}: the job around this one may hold it, and an older heavy does not say"));
     }
 }
 
@@ -136,7 +123,6 @@ struct Job<'a> {
     slot: SlotNeed,
     wait_for: &'a BTreeSet<ResourceName>,
     may_wait: bool,
-    skipped: &'a BTreeSet<ResourceName>,
 }
 
 impl Job<'_> {
@@ -206,7 +192,14 @@ impl Job<'_> {
         };
         sys::forward_to(child);
         let (sender, exits) = mpsc::channel();
-        std::thread::spawn(move || sender.send(sys::wait_for_exit(child)));
+        let watcher = std::thread::Builder::new().spawn({
+            let sender = sender.clone();
+            move || sender.send(sys::wait_for_exit(child))
+        });
+        if watcher.is_err() {
+            // No thread to spare: the job goes on under its locks, without a limit.
+            let _ = sender.send(sys::wait_for_exit(child));
+        }
         let limit = (self.lane == Lane::Short && self.slot != SlotNeed::Shared)
             .then(|| Duration::try_from_secs_f64(config.short_seconds).unwrap_or(Duration::MAX));
         // A job can end just after the limit passed, and then it must not start again.
@@ -215,8 +208,8 @@ impl Job<'_> {
             None => (ended(exits.recv().ok()), false, true),
             Some(Ok(exit)) => (ended(Some(exit)), false, true),
             Some(Err(_)) => {
-                let (exit, stopped_whole_tree) = stop_tree(child, &exits);
-                (exit, true, stopped_whole_tree)
+                let (exit, cut, stopped_whole_tree) = stop_tree(child, &exits);
+                (exit, cut, stopped_whole_tree)
             }
         };
         let ran = started.elapsed();
@@ -244,7 +237,6 @@ impl Job<'_> {
             load: (readings_at_start.0, sys::load1()),
             free_percent: (readings_at_start.1, sys::free_memory_percent()),
             resources: names(self.wait_for),
-            skipped: names(self.skipped),
             cpu_seconds: exit.cpu_seconds,
             peak_rss_mb: exit.peak_rss_mb,
             held_seconds,
@@ -271,7 +263,11 @@ impl Job<'_> {
         if cut && !stopped_by_signal {
             say(&format!("{limit_text}: starting it again as a normal one"));
         }
-        match (sys::stop_forwarding(), cut) {
+        let stopped_by = sys::stop_forwarding();
+        if let Some(signal) = stopped_by.filter(|signal| exit.code == 128 + signal) {
+            sys::end_by(signal);
+        }
+        match (stopped_by, cut) {
             (Some(signal), true) => Outcome::Done(128 + signal),
             (None, true) => Outcome::Again,
             (_, false) => Outcome::Done(exit.code),
@@ -371,10 +367,14 @@ fn all_processes() -> HashMap<Pid, sys::Process> {
 
 /// Stops a short job and what it started: killing a package manager alone leaves its runtime running.
 ///
-/// The job stays in the process group of `heavy`, so whatever kills that group ends the job too. The flag is
-/// false when some of it may still run, as when a sandbox hid or protected what the job started.
-fn stop_tree(child: Pid, exits: &Receiver<std::io::Result<Exit>>) -> (Exit, bool) {
+/// The job stays in the process group of `heavy`, so whatever kills that group ends the job too. The first flag is
+/// false when the job ended by itself before the first signal. The second one is false when some of it may still
+/// run, as when a sandbox hid or protected what the job started.
+fn stop_tree(child: Pid, exits: &Receiver<std::io::Result<Exit>>) -> (Exit, bool, bool) {
     let (mut tree, mut stopped_all) = Tree::of(child);
+    if let Ok(exit) = exits.try_recv() {
+        return (ended(Some(exit)), false, true);
+    }
     let mut exit = None;
     for signal in [sys::SIGTERM, sys::SIGKILL] {
         // The job's own pid is free for reuse once it was waited for.
@@ -399,5 +399,5 @@ fn stop_tree(child: Pid, exits: &Receiver<std::io::Result<Exit>>) -> (Exit, bool
     }
     stopped_all &= tree.known.is_empty() && !tree.may_have_lost_one;
     // What no signal could stop yet still needs its slot.
-    (ended(exit.or_else(|| exits.recv().ok())), stopped_all)
+    (ended(exit.or_else(|| exits.recv().ok())), true, stopped_all)
 }

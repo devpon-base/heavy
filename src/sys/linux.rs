@@ -45,9 +45,8 @@ pub fn free_memory_percent() -> Option<f64> {
     (total > 0.0).then_some(100.0 * kilobytes("MemAvailable:")? / total)
 }
 
-/// Whether the terminal sent this signal, as for Ctrl+C. The job is in the same group and has it already, and
-/// many tools take a second interrupt as an order to stop without cleaning up.
-pub fn went_to_the_whole_group(info: &libc::siginfo_t) -> bool {
+/// Whether the terminal sent this signal, as for Ctrl+C. A job in the same group has it already, and many tools take a second interrupt as an order to stop without cleaning up.
+pub fn came_from_the_terminal(info: &libc::siginfo_t) -> bool {
     info.si_code == SI_KERNEL
 }
 

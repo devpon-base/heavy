@@ -69,13 +69,15 @@ A script that runs under `heavy` may call `heavy` again. If the inner call waite
 
 Some programs clear the environment of what they start. `heavy` then finds the outer job through the process tree, and the nested jobs borrow its slot one at a time.
 
-Resources follow the same idea. A job takes its slot and every resource it needs in one attempt or takes none, so no job waits while it holds a lock that another needs. A nested job that needs a resource held by a job around it uses it. When it needs a second one, it waits only if the name sorts after all names already held, which rules out a circle. Nested jobs stand at the front of a resource's line, because the job ahead of them may be waiting for the very slot they run in.
+Resources follow the same idea. A job takes its slot and every resource it needs in one attempt or takes none, so no job waits while it holds a lock that another needs. A nested job that needs a resource held by a job around it uses it. When it needs a second one, it waits only if the name sorts after all names already held, which rules out a circle. It also stands in no line. It takes the resource as soon as it is free, because a job ahead of it in the line may be waiting for the very slot it runs in.
 
 ## Known limits
 
-- **Your processes are yours to stop.** A stop signal to `heavy` goes to the job's own process, as in a shell. What that process leaves running in the background is no longer counted, and its slot is free.
-- **Ctrl+C reaches a job twice on macOS.** The terminal sends it to the job and `heavy` forwards it, because macOS does not say where a signal came from. On Linux it arrives once.
-- **A job that needs two resources keeps its place in both lines.** While one of them is busy, later jobs wait for the other one too.
+- **Your processes are yours to stop.** INT, TERM, HUP, QUIT, USR1 and USR2 sent to `heavy` go to the job's own process, as in a shell. What that process leaves running in the background is no longer counted, and its slot is free.
+- **A job can hide from its own stop.** A short job over its limit is stopped with everything it started. A process that the job starts while it is being stopped, in a process group of its own, can escape that and run beside the second start.
+- **A signal to the whole process group reaches the job twice.** The job gets its own and the one that `heavy` forwards. Linux says when a signal came from the terminal, so Ctrl+C arrives once there. macOS does not.
+- **The line of a resource goes by arrival.** A job that is first in it and still waits for a slot, or for a second resource, keeps later jobs out, also short ones that could start.
+- **The log grows.** `heavy` never cuts `log.jsonl`. You can delete or rotate it at any time. Fairness and the short lane then start to learn again.
 - **Do not delete the lock files while jobs run.** A new file is a new lock, and two jobs would then share a slot. To start over, stop all jobs first.
 - **Cooperative.** A program started without `heavy` is not limited. Its load is seen, and it is never stopped.
 - **Light work can be slower.** When all jobs together fit on the machine, no limiter at all finishes sooner. See [benchmarks.md](benchmarks.md).

@@ -59,6 +59,7 @@ fn lane_turn(view: &View, me: &Waiter, policy: &Policy) -> LaneTurn {
 }
 
 /// Whether this waiter is the first live one in the line of every resource it waits for, and each is free.
+/// A nested job stands in no line.
 fn resources_are_ready(view: &View, me: &Waiter) -> (bool, bool) {
     let mut heads_every_line = true;
     let mut all_free = true;
@@ -66,10 +67,13 @@ fn resources_are_ready(view: &View, me: &Waiter) -> (bool, bool) {
         let Some(resource) = view.resources.get(name) else {
             return (false, false);
         };
+        all_free &= !resource.held;
+        if me.slot != SlotNeed::Own {
+            continue;
+        }
         let head = resource.queue.tickets().first().map(|ticket| &ticket.name);
         heads_every_line &=
             matches!(resource.queue, QueueView::Listed(_)) && head.is_some() && head == me.resource_ticket.as_ref();
-        all_free &= !resource.held;
     }
     (heads_every_line, all_free)
 }

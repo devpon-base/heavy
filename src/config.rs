@@ -325,7 +325,9 @@ fn parse_file(text: &str) -> (FileValues, Vec<String>) {
         values.slots = top.integer("slots", 1, MAX_SLOTS);
         values.settle_seconds = top.number("settle_seconds", 0.0);
         values.short_seconds = top.number("short_seconds", 0.001);
-        values.auto_short = top.boolean("auto_short");
+        // A wrong value must not start a job twice that the user wants to protect.
+        let names_auto_short = top.table.contains_key("auto_short");
+        values.auto_short = top.boolean("auto_short").or(names_auto_short.then_some(false));
         values.wrappers = top.strings("wrappers");
         values.never_restart_env = top.pattern("never_restart_env");
     }
@@ -361,12 +363,16 @@ fn parse_file(text: &str) -> (FileValues, Vec<String>) {
                 }
             };
             let mut reader = Reader { table: &mut entry, path: &path, problems: &mut problems };
+            let problems_before = reader.problems.len();
             let matches = reader.strings("match").unwrap_or_default();
             reader.finish();
+            if problems.len() > problems_before {
+                continue;
+            }
             if matches.iter().any(String::is_empty) {
                 problems.push(format!("{path}match holds an empty string, which would match every command"));
             }
-            values.resources.insert(name, matches.iter().map(|text| text.to_lowercase()).collect());
+            values.resources.insert(name, matches.iter().map(|text| text.to_ascii_lowercase()).collect());
         }
     }
     match table.remove("restartable") {
@@ -735,6 +741,9 @@ mod tests {
 
     #[test]
     fn a_wrong_limit_never_lets_more_jobs_run() {
+        assert!(!load(Some("auto_short = \"false\"\n"), no_env, 4).config.auto_short);
+        let unity = ResourceName::parse("unity").unwrap();
+        assert_eq!(load(Some("[resource.unity]\nmatch = 2\n"), no_env, 4).config.resources[&unity], ["-batchmode"]);
         let wrong_rank = "[[extra]]\nload_per_core = 2\nmin_free_percent = 30\nmin_idle_share = 'half'\n";
         assert_eq!(load(Some(wrong_rank), no_env, 4).config.policy.layout.extra, 0);
         let wrong_unless = "[[restartable]]\nrun = 'make lint'\nunless = '('\n";

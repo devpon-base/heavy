@@ -32,8 +32,8 @@ after the last start.
 Each witness records its own start, end and reported holder. The checker
 compares those intervals with the driver's submissions, kills and exits.
 Unrelated jobs cannot share a slot, even if both claim the same holder.
-Requests for the same resource cannot overlap. Only top-level jobs request
-resources, avoiding nested requests that may be intentionally skipped.
+Requests for the same resource cannot overlap. A nested job asks only for a
+name that sorts after those around it, because any other can be refused.
 A limiter rejecting the resource flag with usage error 2 still gets normal
 lane tests with the built-in batch flag. The tool announces skipped coverage.
 

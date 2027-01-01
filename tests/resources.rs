@@ -94,7 +94,9 @@ fn a_nested_job_waits_for_a_second_resource_whose_name_sorts_after_the_first() {
     let limiter = Limiter::new(4);
     let mut holder = needs(&limiter, "b", &format!("{HOLD}; {}", says("holder"))).hold();
     let script = format!("heavy --resource b sh -c '{}; exit 7'; exit $?", says("nested"));
-    let job = limiter.queue("b", needs(&limiter, "a", &script));
+    let job = needs(&limiter, "a", &script).start();
+    common::wait_until("the nested job to wait", || job.stderr().contains("one job at a time may use b"));
+    assert!(limiter.trace().is_empty());
     holder.release();
     job.expect_exit(7);
     assert_eq!(limiter.trace(), ["holder", "nested"]);
@@ -108,6 +110,58 @@ fn a_nested_job_is_refused_a_second_resource_whose_name_sorts_before_the_first()
     let job = needs(&limiter, "b", &format!("heavy --resource a sh -c '{}'; exit $?", says("nested"))).expect_exit(125);
     assert!(holder.is_running());
     assert!(job.stderr().contains("could deadlock"), "{}", job.stderr());
+    assert!(limiter.trace().is_empty());
+}
+
+/// `b` is free, but the older waiter in its line cannot go on before the outer job gives `a` back.
+#[test]
+fn a_nested_job_takes_a_free_resource_past_a_waiter_that_needs_the_resource_around_it() {
+    let limiter = Limiter::new(4);
+    let nested = format!("heavy --resource b sh -c '{}; exit 7'; exit $?", says("nested"));
+    let mut outer = needs(&limiter, "a", &format!("{HOLD}; {nested}")).hold();
+    let both = ["--resource", "a", "--resource", "b", "sh", "-c", &says("both")];
+    let older = limiter.queue("b", limiter.heavy(&both));
+    outer.release();
+    outer.expect_exit(7);
+    older.expect_exit(0);
+    assert_eq!(limiter.trace(), ["nested", "both"]);
+}
+
+/// The second nested job waits for the slot that the first one borrows, and the first one needs the resource.
+#[test]
+fn a_step_of_a_borrower_takes_a_resource_that_the_next_borrower_waits_for() {
+    let limiter = Limiter::new(1);
+    let cleared = "env -u HEAVY_HELD -u HEAVY_LENDER -u HEAVY_RESOURCES heavy";
+    let step = format!("{}; wait-for go; heavy --resource gpu sh -c \"{}\"", says("first"), says("step"));
+    let first = format!("{cleared} sh -c '{step}' &");
+    let second = format!("wait-for second; {cleared} --resource gpu sh -c '{}' & wait", says("second"));
+    let outer = limiter.sh(&format!("{first} {second}")).start();
+    limiter.wait_for_trace(&["first"]);
+    limiter.touch("second");
+    limiter.wait_for_waiting("normal", 1);
+    limiter.touch("go");
+    outer.expect_exit(0);
+    assert_eq!(limiter.trace(), ["first", "step", "second"]);
+}
+
+/// The step has the env of its job and no longer its process tree, like one in a terminal multiplexer.
+#[test]
+fn a_step_that_lost_its_parent_runs_with_the_resource_of_its_job() {
+    let limiter = Limiter::new(2);
+    let step = format!("sleep 0.5; heavy --resource license sh -c '{}'", says("step"));
+    let job = licensed(&limiter, &format!("(({step}) &); wait-for end")).start();
+    limiter.wait_for_trace(&["step"]);
+    assert!(job.is_running());
+    limiter.touch("end");
+}
+
+/// A holder of an older version writes no name, so it could be the job around this one.
+#[test]
+fn a_nested_job_is_refused_a_resource_whose_holder_has_no_name() {
+    let limiter = Limiter::new(4);
+    let _holder = limiter.lock_file("gpu.lock", "");
+    let script = format!("heavy --resource gpu sh -c '{}'; exit $?", says("nested"));
+    limiter.sh(&script).expect_exit(125);
     assert!(limiter.trace().is_empty());
 }
 
@@ -133,7 +187,7 @@ fn nested_jobs_that_boot_one_at_a_time_let_the_jobs_around_them_overlap() {
     };
     let a = outer("a").start();
     limiter.wait_for_trace(&["a-boots"]);
-    let b = limiter.queue("sim-boot", outer("b"));
+    let b = outer("b").start();
     limiter.assert_trace_stays(&["a-boots"]);
     limiter.touch("a-may-go-on");
     limiter.wait_for_trace(&["a-boots", "a-is-up", "b-boots"]);

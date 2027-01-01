@@ -31,7 +31,9 @@ pub struct Process {
     pub is_suspended: bool,
 }
 
-pub const STOP_SIGNALS: [i32; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
+const STOP_SIGNALS: [i32; 4] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT];
+/// Signals that ask the job for something and would end `heavy` under it.
+const REQUEST_SIGNALS: [i32; 2] = [libc::SIGUSR1, libc::SIGUSR2];
 pub const SIGTERM: i32 = libc::SIGTERM;
 pub const SIGKILL: i32 = libc::SIGKILL;
 
@@ -104,6 +106,13 @@ pub fn open_own(options: &mut OpenOptions, path: &Path) -> io::Result<File> {
             fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|_| error)?;
             options.open(path)
         }
+        Ok(file) => {
+            // A strict umask would close the file to every later process of this user.
+            if file.metadata()?.permissions().mode() & 0o600 != 0o600 {
+                file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            }
+            Ok(file)
+        }
         other => other,
     }
 }
@@ -174,22 +183,47 @@ pub fn clock_text() -> String {
 
 static CHILD: AtomicI32 = AtomicI32::new(0);
 static FIRST_STOP: AtomicI32 = AtomicI32::new(0);
+/// A signal that came before the job had a pid.
+static PENDING: AtomicI32 = AtomicI32::new(0);
 
 extern "C" fn forward(signal: libc::c_int, info: *mut libc::siginfo_t, _context: *mut libc::c_void) {
-    let _ = FIRST_STOP.compare_exchange(0, signal, Ordering::SeqCst, Ordering::SeqCst);
-    // SAFETY: the kernel passes a valid `info` to a handler installed with SA_SIGINFO.
-    if unsafe { os::went_to_the_whole_group(&*info) } {
-        return;
+    if STOP_SIGNALS.contains(&signal) {
+        let _ = FIRST_STOP.compare_exchange(0, signal, Ordering::SeqCst, Ordering::SeqCst);
     }
     let child = CHILD.load(Ordering::SeqCst);
-    if child > 0 {
+    if child <= 0 {
+        // Nobody to send it to yet. Whoever empties this, here or in `forward_to`, sends it, so it goes out once.
+        PENDING.store(signal, Ordering::SeqCst);
+        send_pending();
+        return;
+    }
+    // SAFETY: the kernel passes a valid `info` to a handler installed with SA_SIGINFO, and the calls are safe here.
+    unsafe {
+        // `timeout` moves itself to a group of its own, and a hang-up can go to the leader of the session only.
+        let has_it_already = [libc::SIGINT, libc::SIGQUIT].contains(&signal)
+            && os::came_from_the_terminal(&*info)
+            && libc::getpgid(child) == libc::getpgrp();
+        // The job can have ended since the first look, and its pid is free then.
+        if !has_it_already && CHILD.load(Ordering::SeqCst) == child {
+            libc::kill(child, signal);
+        }
+    }
+}
+
+fn send_pending() {
+    let child = CHILD.load(Ordering::SeqCst);
+    if child <= 0 {
+        return;
+    }
+    let signal = PENDING.swap(0, Ordering::SeqCst);
+    if signal != 0 {
         // SAFETY: `kill` is safe to call from a signal handler.
         unsafe { libc::kill(child, signal) };
     }
 }
 
 fn handle_stop_signals(handler: libc::sighandler_t) {
-    for signal in STOP_SIGNALS {
+    for signal in STOP_SIGNALS.into_iter().chain(REQUEST_SIGNALS) {
         // SAFETY: the handler only touches atomics and makes calls that a handler may make. SA_RESTART keeps a
         // wait from failing.
         unsafe {
@@ -207,20 +241,18 @@ fn handle_stop_signals(handler: libc::sighandler_t) {
     }
 }
 
-/// From now on SIGINT, SIGTERM and SIGHUP do not end `heavy`: they go to the job, once it is named.
+/// From now on no signal that can be caught and has a use ends `heavy`: they go to the job, once it is named.
 pub fn forward_stop_signals() {
     FIRST_STOP.store(0, Ordering::SeqCst);
     CHILD.store(0, Ordering::SeqCst);
+    PENDING.store(0, Ordering::SeqCst);
     handle_stop_signals(forward as *const () as libc::sighandler_t);
 }
 
 /// Names the job that gets the stop signals, and sends it the one that came before it had a name.
 pub fn forward_to(child: Pid) {
     CHILD.store(child as i32, Ordering::SeqCst);
-    let early = FIRST_STOP.load(Ordering::SeqCst);
-    if early != 0 {
-        let _ = send_signal(child, early);
-    }
+    send_pending();
 }
 
 /// Lets a stop signal end `heavy` again, and gives the first one that came while the job ran.
@@ -228,6 +260,15 @@ pub fn stop_forwarding() -> Option<i32> {
     handle_stop_signals(libc::SIG_DFL);
     // Read last: a stop can arrive up to here.
     Some(FIRST_STOP.load(Ordering::SeqCst)).filter(|signal| *signal != 0)
+}
+
+/// Ends this process by the signal that ended its job, so a loop in a shell stops as it does without `heavy`.
+/// It returns only for a signal that would leave a core file or that does not end a process.
+pub fn end_by(signal: i32) {
+    if [libc::SIGINT, libc::SIGTERM, libc::SIGHUP].contains(&signal) {
+        // SAFETY: `raise` takes a plain number.
+        unsafe { libc::raise(signal) };
+    }
 }
 
 /// The first stop signal that came since `forward_stop_signals`.

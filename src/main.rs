@@ -25,7 +25,7 @@ fn heavy_main(args: Vec<OsString>) -> i32 {
     let command = match cli::parse(args) {
         Ok(command) => command,
         Err(problem) => {
-            eprintln!("heavy: {problem}\n\n{}\n\nTry `heavy --help`.", cli::USAGE);
+            say(&format!("{problem}\n\n{}\n\nTry `heavy --help`.", cli::USAGE));
             return WRONG_USAGE;
         }
     };
@@ -86,7 +86,7 @@ fn heavy_main(args: Vec<OsString>) -> i32 {
 fn show_config(loaded: &Loaded, directory: &str, directory_source: Source) -> i32 {
     show(&loaded.describe(directory, directory_source));
     for problem in &loaded.problems {
-        eprintln!("heavy: {problem}");
+        say(problem);
     }
     if loaded.file_is_valid { 0 } else { WRONG_USAGE }
 }

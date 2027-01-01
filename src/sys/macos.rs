@@ -52,7 +52,7 @@ pub fn process(pid: Pid) -> Option<Process> {
 
 /// Never known here: a signal from the terminal looks like one from `kill`. Forwarding one twice is better than
 /// losing one.
-pub fn went_to_the_whole_group(_info: &libc::siginfo_t) -> bool {
+pub fn came_from_the_terminal(_info: &libc::siginfo_t) -> bool {
     false
 }
 

@@ -74,7 +74,7 @@ min_idle_share = 0.39
 max_swap_in_kib_per_second = 1600
 ```
 
-`extra` can also be a number from 0 to 4. It keeps that many entries of the built-in table, so `extra = 0` leaves only the base slots.
+An entry without `min_idle_share` or `max_swap_in_kib_per_second` has no such limit, so set both on every entry after the first. `extra` can also be a number from 0 to 4. It keeps that many entries of the built-in table, so `extra = 0` leaves only the base slots.
 
 ## Resources
 
@@ -91,13 +91,13 @@ Or let `heavy` recognize the jobs that need it. The strings are compared without
 match = ["xcodebuild test", "simctl boot"]
 ```
 
-A script can also name what it needs in a comment:
+`heavy` reads the first 256 KiB of a script that the command names, seen from the current directory. A script can also name what it needs in a comment:
 
 ```sh
 # heavy: resource=staging-db
 ```
 
-One resource, `unity`, is built in and matches `-batchmode`, because two Unity editors in batch mode can exhaust the memory of a workstation. To turn it off, write `[resource.unity]` with `match = []`.
+A name has lowercase letters, digits and hyphens. One resource, `unity`, is built in and matches `-batchmode`, because two Unity editors in batch mode can exhaust the memory of a workstation. To turn it off, write `[resource.unity]` with `match = []`.
 
 A job holds all its resources for its whole run. A job inside it that needs a second resource waits for it only when the name sorts after the ones already held, so that no two jobs can wait for each other. Otherwise it takes the resource if it is free, and exits with status 125 if it is not. To avoid that, name every resource on the outermost `heavy`.
 

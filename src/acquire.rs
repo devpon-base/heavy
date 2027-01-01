@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::config::Policy;
 use crate::message::say;
 use crate::model::{DirKey, JobId, Lane, QueueId, ResourceName, SlotIndex, SlotNeed, TicketName};
-use crate::policy::{Decision, Machine, Pace, SlotState, TicketStep, Turn, View, Waiter, decide, gate};
+use crate::policy::{Decision, Machine, Pace, QueueView, SlotState, TicketStep, Turn, View, Waiter, decide, gate};
 use crate::store::{LockState, Observer, Store, Ticket, clear_holder, write_extra_start};
 use crate::sys;
 
@@ -17,8 +17,8 @@ const SLOW_LOOK: Duration = Duration::from_secs(1);
 /// A nested job that waited this long while no slot changed hands may be waiting for a job that waits for it.
 const STALLED_LOAN: Duration = Duration::from_secs(600);
 
-/// Longer than any wait, and shorter than the time since the epoch.
-const AHEAD_NS: u64 = 1 << 60;
+/// How long an error may last that is not a sandbox's answer, such as a full file table.
+const PASSING_TROUBLE: Duration = Duration::from_secs(10);
 
 /// A slot of this job's own, or the loan of the slot of the job around it.
 pub struct Grant {
@@ -83,11 +83,10 @@ pub fn acquire(store: &Store, policy: &Policy, want: &Want) -> io::Result<Acquir
     };
     // One arrival time in every line, so all lines order two waiters the same way. Kept until the job may run.
     let mut resource_tickets = Vec::new();
-    if !want.wait_for.is_empty() {
-        // A nested job keeps the slot of the job around it busy while it waits, and a job ahead of it may need
-        // that slot. So nested jobs form the front of the line, in arrival order.
-        let place_in_line = if want.slot == SlotNeed::Own { arrived_ns } else { arrived_ns.saturating_sub(AHEAD_NS) };
-        let name = TicketName { arrived_ns: place_in_line, dir: None, pid: me.pid };
+    // A nested job keeps the slot of the job around it busy while it waits, so it stands in no line: it must not
+    // wait for a job ahead of it that needs that slot, and a job behind it must not wait for it in turn.
+    if !want.wait_for.is_empty() && want.slot == SlotNeed::Own {
+        let name = TicketName { arrived_ns, dir: None, pid: me.pid };
         for resource in want.wait_for {
             resource_tickets.push(store.publish(&QueueId::Resource(resource.clone()), name.clone(), None)?);
         }
@@ -121,8 +120,17 @@ pub fn acquire(store: &Store, policy: &Policy, want: &Want) -> io::Result<Acquir
     let mut last_slots: Vec<SlotState> = Vec::new();
     let mut slots_changed = Instant::now();
     let mut warned_of_stall = false;
+    let mut trouble = Trouble::default();
     loop {
+        trouble.start_look();
         let view = observer.view(&me);
+        if view.resources.values().any(|resource| resource.queue == QueueView::Denied) {
+            trouble.note(io::Error::new(ErrorKind::PermissionDenied, "the line of a resource cannot be read"))?;
+        }
+        let can_never_start = |slot: &SlotIndex| view.slots[usize::from(slot.0)] == SlotState::Denied;
+        if want.slot == SlotNeed::Own && policy.layout.of(me.lane).iter().all(can_never_start) {
+            trouble.note(io::Error::new(ErrorKind::PermissionDenied, "no slot of this lane can be locked"))?;
+        }
         let is_held = want.slot != SlotNeed::Shared && gate::observe(&mut me.seen, &view, me.lane, policy);
         if is_held {
             held_seconds += last_look.elapsed().as_secs_f64();
@@ -130,9 +138,8 @@ pub fn acquire(store: &Store, policy: &Policy, want: &Want) -> io::Result<Acquir
         last_look = Instant::now();
         let pace = match decide(&view, &me, policy) {
             Decision::Try { loan, slots, turn } => {
-                if let Some((held, turn)) =
-                    take(store, policy, &me, &mut observer, lender.filter(|_| loan), &slots, turn)?
-                {
+                let taken = take(store, policy, &me, &mut observer, lender.filter(|_| loan), &slots, turn);
+                if let Some((held, turn)) = taken.or_else(|error| trouble.note(error).map(|()| None))? {
                     if told {
                         say(&got_message(&held, waited_since.elapsed()));
                     }
@@ -150,7 +157,7 @@ pub fn acquire(store: &Store, policy: &Policy, want: &Want) -> io::Result<Acquir
                     return Ok(Acquired { held, turn, held_seconds, machine: view.machine });
                 }
                 if want.slot != SlotNeed::Shared && lane_ticket.is_none() {
-                    publish(&mut me, &mut lane_ticket)?;
+                    publish(&mut me, &mut lane_ticket).or_else(|error| trouble.note(error))?;
                 }
                 Pace::Fast
             }
@@ -162,7 +169,9 @@ pub fn acquire(store: &Store, policy: &Policy, want: &Want) -> io::Result<Acquir
             Decision::Wait { pace, lane_ticket: step } => {
                 match step {
                     TicketStep::Keep => {}
-                    TicketStep::Publish => publish(&mut me, &mut lane_ticket)?,
+                    TicketStep::Publish => {
+                        publish(&mut me, &mut lane_ticket).or_else(|error| trouble.note(error))?;
+                    }
                     TicketStep::Withdraw => {
                         lane_ticket = None;
                         me.lane_ticket = None;
@@ -224,6 +233,7 @@ fn take(
             Turn::Loan,
         )));
     }
+    let mut failed = None;
     for slot in slots {
         let taken = if store.layout.extra().any(|extra| extra == *slot) {
             take_extra(store, policy, me, observer, *slot)
@@ -238,14 +248,39 @@ fn take(
             }
             Ok(None) => {}
             // A sandbox can deny a slot that no job used yet. The others are still there.
-            Err(error) if matches!(error.kind(), ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem) => {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem | ErrorKind::IsADirectory
+                ) =>
+            {
                 observer.denied.insert(*slot);
             }
-            // Anything else can pass, as a file table that is full does.
-            Err(_) => {}
+            Err(error) => failed = Some(error),
         }
     }
-    Ok(None)
+    failed.map_or(Ok(None), Err)
+}
+
+/// An error that can pass. It ends the wait once every look for a while has met one.
+#[derive(Default)]
+struct Trouble {
+    since: Option<Instant>,
+    in_this_look: bool,
+}
+
+impl Trouble {
+    fn start_look(&mut self) {
+        if !std::mem::take(&mut self.in_this_look) {
+            self.since = None;
+        }
+    }
+
+    fn note(&mut self, error: io::Error) -> io::Result<()> {
+        self.in_this_look = true;
+        let since = *self.since.get_or_insert_with(Instant::now);
+        if since.elapsed() > PASSING_TROUBLE { Err(error) } else { Ok(()) }
+    }
 }
 
 /// Extra jobs start one at a time. Under one lock this looks again at how many run, when the last one started
@@ -279,7 +314,7 @@ fn resources_are_free(view: &View) -> bool {
 fn busy_message(want: &Want) -> String {
     let names = want.wait_for.iter().map(ResourceName::as_str).collect::<Vec<_>>().join(" and ");
     format!(
-        "{names} is in use, and waiting for it here could deadlock, because a job around this one holds another resource. Name every resource on the outermost heavy"
+        "{names} is in use, and waiting for it here could deadlock, because a job around this one holds another resource or may hold this one. Name every resource on the outermost heavy"
     )
 }
 
@@ -312,9 +347,13 @@ fn waiting_message(store: &Store, policy: &Policy, want: &Want, view: &View, is_
     let busy: Vec<String> = slots
         .iter()
         .filter_map(|slot| match store.lock_state(&store.slot_path(*slot)) {
-            LockState::Held(Some(text)) => Some(text.line),
+            // Without the command: this line lands in the output of an unrelated job.
+            LockState::Held(Some(text)) => Some(text.line.split(": ").next().unwrap_or_default().to_owned()),
             _ => None,
         })
         .collect();
+    if busy.is_empty() {
+        return "waiting: another job is first in line for the free slot".to_owned();
+    }
     format!("all {} slots busy, waiting ({})", slots.len(), busy.join("; "))
 }

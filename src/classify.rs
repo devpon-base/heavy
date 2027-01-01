@@ -22,7 +22,9 @@ pub trait Files {
 pub const SCRIPT_BYTES: usize = 256 << 10;
 const DIRECTIVE: &[u8] = b"heavy: resource=";
 /// Options of the built-in wrappers whose next word is their value, not the program.
-const OPTIONS_WITH_A_VALUE: [&str; 7] = ["-u", "-S", "-C", "-P", "-n", "-k", "-s"];
+const OPTIONS_WITH_A_VALUE: [&str; 6] = ["-u", "-C", "-P", "-n", "-k", "-s"];
+/// Options of `env` whose value is a command line of its own, which is not taken apart here.
+const OPTIONS_WITH_A_COMMAND: [&str; 2] = ["-S", "--split-string"];
 
 fn is_assignment(word: &str) -> bool {
     let Some((name, _)) = word.split_once('=') else {
@@ -63,6 +65,9 @@ pub fn program_index(words: &[String], wrappers: &[String]) -> usize {
         }
         at += 1;
         while let Some(word) = words.get(at) {
+            if OPTIONS_WITH_A_COMMAND.iter().any(|option| word.starts_with(option)) {
+                return last_command;
+            }
             if OPTIONS_WITH_A_VALUE.contains(&word.as_str()) {
                 at += 2;
             } else if (word.starts_with('-') && word.len() > 1) || is_duration(word) {
@@ -127,7 +132,7 @@ pub fn needs(
     let mut rest = script.unwrap_or_default();
     while let Some(found) = rest.windows(DIRECTIVE.len()).position(|window| window == DIRECTIVE) {
         rest = &rest[found + DIRECTIVE.len()..];
-        let end = rest.iter().position(|b| !(b.is_ascii_alphanumeric() || *b == b'-')).unwrap_or(rest.len());
+        let end = rest.iter().position(u8::is_ascii_whitespace).unwrap_or(rest.len());
         needs.extend(std::str::from_utf8(&rest[..end]).ok().and_then(|name| ResourceName::parse(name).ok()));
     }
     needs
@@ -261,9 +266,7 @@ pub fn is_restartable<'a>(
         check.run.find(&command).is_some_and(|found| {
             // A whole word: `pytest` must not match `pytest-deploy`.
             let ends_a_word = command[found.end()..].chars().next().is_none_or(char::is_whitespace);
-            found.start() == 0
-                && ends_a_word
-                && !check.unless.as_ref().is_some_and(|unless| unless.is_match(&command[found.end()..]))
+            found.start() == 0 && ends_a_word && !check.unless.as_ref().is_some_and(|unless| unless.is_match(&command))
         })
     })
 }
@@ -483,6 +486,8 @@ mod tests {
             "sh -c go test",
             "make test",
             "pytest-deploy",
+            "env -S ./deploy go test",
+            "env --split-string=./deploy go test",
             "go test-and-publish",
             "env REQUIRE_INTEGRATION=1 go test ./db",
         ] {

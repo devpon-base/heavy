@@ -9,7 +9,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
 use std::process::Stdio;
 
-use common::{HEAVY, Limiter, within_deadline};
+use common::{HEAVY, HOLD, Limiter, says, within_deadline};
 
 #[test]
 fn heavy_ends_with_the_exit_code_of_its_job() {
@@ -26,6 +26,53 @@ fn a_signal_the_caller_ignores_stays_ignored_in_the_job() {
     let hang_up_own = r#"trap '' HUP; exec "$@""#;
     let job = ["sh", "-c", hang_up_own, "sh", HEAVY, "sh", "-c", "kill -HUP $$; exit 7"];
     limiter.command(&job).expect_exit(7);
+}
+
+#[test]
+fn a_signal_that_asks_the_job_for_something_reaches_it_and_keeps_heavy() {
+    let limiter = Limiter::new(1);
+    let script = format!("trap '{}; exit 7' USR1; {}; while :; do sleep 0.05; done", says("asked"), says("ready"));
+    let job = limiter.sh(&script).start();
+    limiter.wait_for_trace(&["ready"]);
+    job.signal(libc::SIGUSR1);
+    job.expect_exit(7);
+    assert_eq!(limiter.trace(), ["ready", "asked"]);
+}
+
+/// A shell goes on with its loop after a command that handled the interrupt and exited.
+#[test]
+fn an_interrupt_ends_heavy_by_the_signal_that_ended_its_job() {
+    let limiter = Limiter::new(1);
+    let job = limiter.sh("echo running; exec cat").hold();
+    job.signal(libc::SIGINT);
+    assert_eq!(job.ended_by(), Some(libc::SIGINT));
+}
+
+#[test]
+fn a_waiting_job_does_not_print_the_arguments_of_another() {
+    let limiter = Limiter::new(1);
+    let mut holder = limiter.sh(&format!("{HOLD}; : secret-argument")).hold();
+    let waiter = limiter.queue("normal", limiter.sh("true"));
+    common::wait_until("the waiter to say so", || waiter.stderr().contains("slots busy"));
+    assert!(!waiter.stderr().contains("secret-argument"), "{}", waiter.stderr());
+    holder.release();
+    waiter.expect_exit(0);
+}
+
+#[test]
+fn a_slot_that_can_never_be_taken_ends_the_wait() {
+    let limiter = Limiter::new(1);
+    std::fs::create_dir(limiter.directory().join("slot-0.lock")).unwrap();
+    limiter.sh("true").expect_exit(125);
+}
+
+#[test]
+fn a_job_with_a_strict_umask_leaves_its_slot_open_to_the_next_one() {
+    let limiter = Limiter::new(1);
+    for _ in 0..2 {
+        limiter.command(&["sh", "-c", "umask 0777; exec heavy true"]).expect_exit(0);
+    }
+    limiter.sh("exit 7").expect_exit(7);
 }
 
 #[test]

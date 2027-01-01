@@ -39,7 +39,6 @@ pub struct Row<'a> {
     pub load: (Option<f64>, Option<f64>),
     pub free_percent: (Option<f64>, Option<f64>),
     pub resources: Vec<&'a str>,
-    pub skipped: Vec<&'a str>,
     pub cpu_seconds: f64,
     pub peak_rss_mb: f64,
     pub held_seconds: f64,
@@ -91,9 +90,6 @@ impl Row<'_> {
         put("v", json!(VERSION));
         if !self.resources.is_empty() {
             put("res", json!(self.resources));
-        }
-        if !self.skipped.is_empty() {
-            put("skip", json!(self.skipped));
         }
         if self.held_seconds > 0.0 {
             put("hold", json!(tenths(self.held_seconds)));
@@ -197,7 +193,7 @@ fn of_lane<'a>(rows: &'a [Value], lane: &'a str) -> impl Iterator<Item = &'a Val
 
 fn waits_line(name: &str, mut waits: Vec<f64>) -> String {
     waits.sort_by(f64::total_cmp);
-    let p90 = waits[(0.9 * (waits.len() - 1) as f64) as usize];
+    let p90 = waits[(waits.len() * 9).div_ceil(10) - 1];
     format!("{name}: {} jobs, median wait {:.0}s, p90 wait {p90:.0}s", waits.len(), median(&waits))
 }
 
@@ -300,7 +296,7 @@ mod tests {
         ] {
             assert_eq!(read[key], expected, "{key} in {line}");
         }
-        for absent in ["res", "skip", "hold", "rank", "idle", "swapin"] {
+        for absent in ["res", "hold", "rank", "idle", "swapin"] {
             assert!(read.get(absent).is_none(), "{absent} in {line}");
         }
         let span = Span::from_log_line(line.as_bytes()).unwrap();
@@ -314,7 +310,6 @@ mod tests {
             job: &long,
             program: &long,
             resources: vec!["unity", "ios-simulator"],
-            skipped: vec!["gpu"],
             held_seconds: 30.04,
             rank: Some(2),
             idle_share: Some(0.456),
@@ -326,10 +321,7 @@ mod tests {
         let read: Value = serde_json::from_str(&line).unwrap();
         assert_eq!((&read["rank"], &read["idle"], &read["swapin"]), (&json!(2), &json!(0.46), &json!(1235)));
         let read: Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(
-            (&read["res"], &read["skip"], &read["hold"]),
-            (&json!(["unity", "ios-simulator"]), &json!(["gpu"]), &json!(30.0))
-        );
+        assert_eq!((&read["res"], &read["hold"]), (&json!(["unity", "ios-simulator"]), &json!(30.0)));
     }
 
     #[test]
@@ -365,7 +357,7 @@ mod tests {
         assert_eq!(
             report(&text, 100.0),
             "short: 1 jobs, median wait 2s, p90 wait 2s, median run 1s, 1 over the limit\n\
-             normal: 2 jobs, median wait 2s, p90 wait 0s, median run 16s, 0 over the limit\n\
+             normal: 2 jobs, median wait 2s, p90 wait 3s, median run 16s, 0 over the limit\n\
              resource unity: 1 jobs, median wait 3s, p90 wait 3s\n\
              overload: 1 starts held for 30s in all\n\
              lost: 1 jobs whose heavy was killed before it could log them\n"

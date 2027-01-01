@@ -1,10 +1,14 @@
 //! Finds where this process is among the running jobs, from the env, the process tree and the lock files.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::time::Duration;
 
 use crate::model::{AncestorResources, Nesting, Pid, Place, ResourceName, SlotIndex};
 use crate::store::{LockState, Store};
 use crate::sys;
+
+const NAMING_LOOKS: u32 = 10;
+const NAMING_PAUSE: Duration = Duration::from_millis(50);
 
 pub const HELD_ENV: &str = "HEAVY_HELD";
 pub const LENDER_ENV: &str = "HEAVY_LENDER";
@@ -102,29 +106,40 @@ fn ancestor_resources(
     ancestors: &[Pid],
 ) -> AncestorResources {
     let names = store.resource_names(known.into_iter().chain(named_in_env(env).map(|(name, _)| name)));
-    let mut holders: BTreeMap<ResourceName, Pid> = BTreeMap::new();
+    let mut held: BTreeMap<ResourceName, Pid> = BTreeMap::new();
     let mut a_holder_is_unnamed = false;
     for name in names {
-        match store.lock_state(&store.resource_path(&name)) {
-            LockState::Held(Some(text)) if sys::is_alive(text.pid) => {
-                holders.insert(name, text.pid);
+        match holder_of(store, &name) {
+            Holder::Named(pid) => {
+                held.insert(name, pid);
             }
-            LockState::Held(_) => a_holder_is_unnamed = true,
-            LockState::Free | LockState::Denied => {}
+            Holder::Unnamed => a_holder_is_unnamed = true,
+            Holder::None => {}
         }
     }
-    let is_nested = place != Place::Top;
-    // An unnamed holder can be the job around this one.
-    if is_nested && a_holder_is_unnamed {
-        return AncestorResources::Unknown;
+    // The env also names them for a step that lost its parent, as one in a terminal multiplexer.
+    let from_env: BTreeMap<ResourceName, Pid> = named_in_env(env).collect();
+    held.retain(|name, pid| from_env.get(name) == Some(pid) || !tree_hidden && ancestors.contains(pid));
+    AncestorResources { held, may_hold_more: a_holder_is_unnamed && place != Place::Top }
+}
+
+enum Holder {
+    None,
+    Named(Pid),
+    Unnamed,
+}
+
+/// Who holds a resource. A holder writes its name just after it takes the lock, so an unnamed one gets a moment.
+fn holder_of(store: &Store, name: &ResourceName) -> Holder {
+    let path = store.resource_path(name);
+    for _ in 0..NAMING_LOOKS {
+        match store.lock_state(&path) {
+            LockState::Held(Some(text)) if sys::is_alive(text.pid) => return Holder::Named(text.pid),
+            LockState::Held(_) => std::thread::sleep(NAMING_PAUSE),
+            LockState::Free | LockState::Denied => return Holder::None,
+        }
     }
-    if tree_hidden {
-        return AncestorResources::Known(
-            named_in_env(env).filter(|(name, pid)| holders.get(name) == Some(pid)).collect(),
-        );
-    }
-    holders.retain(|_, pid| ancestors.contains(pid));
-    AncestorResources::Known(holders)
+    Holder::Unnamed
 }
 
 /// The nearest running job this process is part of, and the resources the jobs around it hold.
@@ -143,7 +158,7 @@ pub fn locate(
         .or_else(|| place_in_lender_env(store, env))
         .unwrap_or(Place::Top);
     let ancestors_hold = if needs.is_empty() {
-        AncestorResources::Known(BTreeMap::new())
+        AncestorResources::default()
     } else {
         let known = needs.iter().cloned().chain(configured).collect();
         ancestor_resources(store, env, known, place, tree_hidden, &ancestors)
@@ -153,10 +168,7 @@ pub fn locate(
 
 /// The value of `HEAVY_RESOURCES` for a job that runs while this process holds `mine`.
 pub fn resources_env(ancestors_hold: &AncestorResources, mine: &BTreeSet<ResourceName>) -> String {
-    let inherited = match ancestors_hold {
-        AncestorResources::Known(held) => held.iter().map(|(name, pid)| format!("{name}:{pid}")).collect(),
-        AncestorResources::Unknown => Vec::new(),
-    };
+    let inherited = ancestors_hold.held.iter().map(|(name, pid)| format!("{name}:{pid}"));
     let own = mine.iter().map(|name| format!("{name}:{}", sys::own_pid()));
-    inherited.into_iter().chain(own).collect::<Vec<_>>().join(" ")
+    inherited.chain(own).collect::<Vec<_>>().join(" ")
 }

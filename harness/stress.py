@@ -219,6 +219,11 @@ def run(args, root, children):
                     if capable[i]:
                         options += [["disk"], ["disk", "port"], ["port", "disk"]]
                     resources = rng.choice(options)
+                elif all(capable) and not any(spec["resources"] for spec in plan[1:]):
+                    # A nested job may wait for a name that sorts after those around it. Any other can be refused,
+                    # and so can all of them while an older version holds a resource without its name.
+                    last = max(plan[0]["resources"], default="")
+                    resources = rng.choice([[], [name for name in ("disk", "port", "unity") if name > last][:1]])
                 # A second clear under a borrower can exec with no observable holder.
                 clear = rng.choice([True, False]) and not (depth == 2 and plan[1]["clear"])
                 plan.append(dict(bin=bins[i], short=short, resources=resources,

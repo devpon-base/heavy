@@ -274,12 +274,13 @@ pub enum Place {
     },
 }
 
-/// The resources that the jobs around this one hold, each with the pid of the `heavy` that holds it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum AncestorResources {
-    Known(BTreeMap<ResourceName, Pid>),
-    /// A sandbox hides the process tree, or a holder of an older version wrote no name.
-    Unknown,
+/// The resources that the jobs around this one hold.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AncestorResources {
+    /// Each with the pid of the `heavy` that holds it.
+    pub held: BTreeMap<ResourceName, Pid>,
+    /// Whether a job around this one may hold another: a holder of an older version writes no name.
+    pub may_hold_more: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -313,38 +314,31 @@ pub enum SlotNeed {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Plan {
     /// Shares the slot of the job around it and waits for nothing: this process becomes the job.
-    Exec { skipped: BTreeSet<ResourceName> },
+    Exec,
     Supervise {
         slot: SlotNeed,
         wait_for: BTreeSet<ResourceName>,
-        /// False when a job around this one holds a resource that sorts after one of `wait_for`. Jobs that take
-        /// resources in name order cannot wait for each other in a circle, and this one would not.
+        /// False when a job around this one holds, or may hold, a resource that sorts after one of `wait_for`.
+        /// Jobs that take resources in name order cannot wait for each other in a circle, and this one would not.
         may_wait: bool,
-        /// Needed, but not waited for, because the job around this one may hold it.
-        skipped: BTreeSet<ResourceName>,
     },
 }
 
 impl Plan {
     /// Decides what a job waits for from where it is.
     pub fn of(needs: &BTreeSet<ResourceName>, nesting: &Nesting) -> Self {
-        let (wait_for, may_wait, skipped) = match &nesting.ancestors_hold {
-            AncestorResources::Unknown => (BTreeSet::new(), true, needs.clone()),
-            AncestorResources::Known(held) => {
-                let new: BTreeSet<ResourceName> =
-                    needs.iter().filter(|name| !held.contains_key(name)).cloned().collect();
-                let in_order = held.keys().next_back().is_none_or(|last| new.iter().all(|name| name > last));
-                (new, in_order, BTreeSet::new())
-            }
+        let around = &nesting.ancestors_hold;
+        let wait_for: BTreeSet<ResourceName> =
+            needs.iter().filter(|name| !around.held.contains_key(name)).cloned().collect();
+        let in_order = around.held.keys().next_back().is_none_or(|last| wait_for.iter().all(|name| name > last));
+        let may_wait = in_order && !around.may_hold_more;
+        let slot = match nesting.place {
+            Place::Shares { .. } if wait_for.is_empty() => return Plan::Exec,
+            Place::Shares { .. } => SlotNeed::Shared,
+            Place::Borrows { lender } => SlotNeed::OwnOrLoan(lender),
+            Place::Top => SlotNeed::Own,
         };
-        match nesting.place {
-            Place::Shares { .. } if wait_for.is_empty() => Plan::Exec { skipped },
-            Place::Shares { .. } => Plan::Supervise { slot: SlotNeed::Shared, wait_for, may_wait, skipped },
-            Place::Borrows { lender } => {
-                Plan::Supervise { slot: SlotNeed::OwnOrLoan(lender), wait_for, may_wait, skipped }
-            }
-            Place::Top => Plan::Supervise { slot: SlotNeed::Own, wait_for, may_wait, skipped },
-        }
+        Plan::Supervise { slot, wait_for, may_wait }
     }
 }
 
@@ -357,7 +351,7 @@ mod tests {
     }
 
     fn held(list: &[&str]) -> AncestorResources {
-        AncestorResources::Known(names(list).into_iter().map(|name| (name, 77)).collect())
+        AncestorResources { held: names(list).into_iter().map(|name| (name, 77)).collect(), may_hold_more: false }
     }
 
     fn job(slot: u16) -> JobId {
@@ -433,7 +427,7 @@ mod tests {
         let nesting = Nesting { place: Place::Top, tree_hidden: false, ancestors_hold: held(&[]) };
         assert_eq!(
             Plan::of(&names(&["a", "b"]), &nesting),
-            Plan::Supervise { slot: SlotNeed::Own, wait_for: names(&["a", "b"]), may_wait: true, skipped: names(&[]) }
+            Plan::Supervise { slot: SlotNeed::Own, wait_for: names(&["a", "b"]), may_wait: true }
         );
     }
 
@@ -444,11 +438,11 @@ mod tests {
             tree_hidden: false,
             ancestors_hold: held(list),
         };
-        assert_eq!(Plan::of(&names(&[]), &shares(&[])), Plan::Exec { skipped: names(&[]) });
-        assert_eq!(Plan::of(&names(&["a"]), &shares(&["a"])), Plan::Exec { skipped: names(&[]) });
+        assert_eq!(Plan::of(&names(&[]), &shares(&[])), Plan::Exec);
+        assert_eq!(Plan::of(&names(&["a"]), &shares(&["a"])), Plan::Exec);
         assert_eq!(
             Plan::of(&names(&["a"]), &shares(&[])),
-            Plan::Supervise { slot: SlotNeed::Shared, wait_for: names(&["a"]), may_wait: true, skipped: names(&[]) }
+            Plan::Supervise { slot: SlotNeed::Shared, wait_for: names(&["a"]), may_wait: true }
         );
     }
 
@@ -458,7 +452,7 @@ mod tests {
             Nesting { place: Place::Shares { holder: job(0) }, tree_hidden: false, ancestors_hold: held(&["b"]) };
         let waits = |needs: &[&str]| match Plan::of(&names(needs), &holds_b) {
             Plan::Supervise { wait_for, may_wait, .. } => (wait_for, may_wait),
-            Plan::Exec { .. } => panic!("it needs a resource"),
+            Plan::Exec => panic!("it needs a resource"),
         };
         assert_eq!(waits(&["b", "c"]), (names(&["c"]), true));
         // Another job can hold `a` and wait for `b`.
@@ -467,21 +461,12 @@ mod tests {
     }
 
     #[test]
-    fn a_job_that_cannot_see_the_jobs_around_it_skips_its_resources() {
-        let hidden = Nesting { place: Place::Top, tree_hidden: true, ancestors_hold: AncestorResources::Unknown };
-        assert_eq!(
-            Plan::of(&names(&["a"]), &hidden),
-            Plan::Supervise { slot: SlotNeed::Own, wait_for: names(&[]), may_wait: true, skipped: names(&["a"]) }
-        );
-        let borrows = Nesting { place: Place::Borrows { lender: job(1) }, ..hidden };
+    fn a_nested_job_does_not_wait_when_the_job_around_it_may_hold_what_it_needs() {
+        let ancestors_hold = AncestorResources { may_hold_more: true, ..AncestorResources::default() };
+        let borrows = Nesting { place: Place::Borrows { lender: job(1) }, tree_hidden: false, ancestors_hold };
         assert_eq!(
             Plan::of(&names(&["a"]), &borrows),
-            Plan::Supervise {
-                slot: SlotNeed::OwnOrLoan(job(1)),
-                wait_for: names(&[]),
-                may_wait: true,
-                skipped: names(&["a"])
-            }
+            Plan::Supervise { slot: SlotNeed::OwnOrLoan(job(1)), wait_for: names(&["a"]), may_wait: false }
         );
     }
 }

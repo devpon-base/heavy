@@ -37,7 +37,7 @@ You need Rust 1.85 or newer.
 | Command | Effect |
 | --- | --- |
 | `heavy <command>` | wait for a slot, run, return the command's exit code |
-| `heavy --short <command>` | for a job of at most two minutes that is safe to start twice. Past the limit it is stopped and runs again as a normal job |
+| `heavy --short <command>` | for a job of at most two minutes that is safe to start twice. Past the limit it is stopped and runs again as a normal job, or exits with 124 when a second start is not safe |
 | `heavy --resource NAME <command>` | also wait until no other job uses NAME |
 | `heavy --status` | who runs in each slot, who is next |
 | `heavy --report [days]` | how long jobs waited and ran |
@@ -45,7 +45,9 @@ You need Rust 1.85 or newer.
 
 `heavy --help` explains the rest.
 
-Scripts can nest. A `heavy` inside a `heavy` job shares the slot of the job around it, so wrapping a command twice does no harm.
+Scripts can nest. A `heavy` inside a `heavy` job shares the slot of the job around it, and its time limit, so wrapping a command twice does no harm.
+
+Common test and lint commands, such as `go test` and `cargo test`, go to the short lane by themselves when their last run was short. To turn that off, set `auto_short = false`.
 
 ## Tell your agents
 

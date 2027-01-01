@@ -417,18 +417,25 @@ impl Job {
 
     /// The exit code once the command ended, or 128 plus the signal that ended it.
     fn end(&self) -> Option<i32> {
+        self.end_as_seen().map(|(code, status)| if code == libc::CLD_EXITED { status } else { 128 + status })
+    }
+
+    /// How the command ended, as the system tells its parent: the kind of end, then the exit code or the signal.
+    fn end_as_seen(&self) -> Option<(i32, i32)> {
         // WNOWAIT leaves the child unreaped, so no other process group can get its number before the drop.
         let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
         // SAFETY: `waitid` fills the zeroed buffer it is given, for a child of this process.
         unsafe {
             let mut info: libc::siginfo_t = std::mem::zeroed();
             assert_eq!(libc::waitid(libc::P_PID, self.pid(), &mut info, flags), 0, "{}", io::Error::last_os_error());
-            match info.si_code {
-                _ if info.si_pid() == 0 => None,
-                libc::CLD_EXITED => Some(info.si_status()),
-                _ => Some(128 + info.si_status()),
-            }
+            (info.si_pid() != 0).then(|| (info.si_code, info.si_status()))
         }
+    }
+
+    /// The signal that ended the command, or `None` when it exited.
+    pub fn ended_by(&self) -> Option<i32> {
+        wait_until("a command to end", || !self.is_running());
+        self.end_as_seen().filter(|(code, _)| *code != libc::CLD_EXITED).map(|(_, signal)| signal)
     }
 
     pub fn is_running(&self) -> bool {
