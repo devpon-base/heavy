@@ -22,12 +22,13 @@ pub fn next_rank(view: &View, policy: &Policy) -> usize {
 /// as if they used their share already, and must come `settle_seconds` after the last start of an extra.
 pub fn has_room(view: &View, policy: &Policy) -> bool {
     let rank = next_rank(view, policy);
+    if policy.by_room {
+        return rank <= usize::from(policy.layout.extra)
+            && view.room.as_ref().is_some_and(|room| room::fits(view, room));
+    }
     let Some(ranks) = policy.ranks.get(..rank) else {
         return false;
     };
-    if policy.by_room {
-        return view.room.as_ref().is_some_and(|room| room::fits(view, room));
-    }
     if rank == 1 {
         return meets(view.machine, &ranks[0]);
     }

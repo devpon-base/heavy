@@ -148,6 +148,9 @@ impl<'a> Observer<'a> {
         let mut view = self.machine_view();
         if self.policy.by_room && me.slot != SlotNeed::Shared {
             view.room = self.room(me, &view.slots);
+            let rates = view.room.as_ref().and_then(|room| room.rates);
+            view.machine.idle_share = rates.map(|rates| (rates.idle_cores / f64::from(sys::cores())).clamp(0.0, 1.0));
+            view.machine.swap_in_bytes = rates.map(|rates| rates.swap_in_bytes);
         }
         let layout = self.store.layout;
         let depths = match me.slot {
