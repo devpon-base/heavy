@@ -7,26 +7,47 @@ use crate::model::{DirKey, JobId, TicketName};
 
 pub const LONGEST_WAIT_SECONDS: f64 = 4.0 * 3600.0;
 
-/// The ticket whose turn a free normal slot is: the oldest one of the directory that used the normal slots
-/// least in the last hour, unless the oldest ticket of all waited four hours or goes by arrival only.
+/// The tickets in the order the free normal slots go to them. Next is always the oldest one of the directory that
+/// used the normal slots least in the last hour, unless the oldest ticket of all waited four hours or goes by
+/// arrival only. Directories that used them equally take turns.
+pub fn in_order<'a>(
+    tickets: &'a [TicketView],
+    usage: Option<&HashMap<DirKey, f64>>,
+    now_epoch: f64,
+) -> impl Iterator<Item = &'a TicketName> {
+    let mut left: Vec<&TicketName> = tickets.iter().map(|ticket| &ticket.name).collect();
+    let mut served: HashMap<DirKey, u32> = HashMap::new();
+    std::iter::from_fn(move || {
+        let oldest = *left.first()?;
+        let mut next = 0;
+        if oldest.dir.is_some() && oldest.waited_seconds(now_epoch) <= LONGEST_WAIT_SECONDS {
+            let used = |dir: &DirKey| {
+                let seconds = usage.and_then(|usage| usage.get(dir)).copied().unwrap_or(0.0);
+                (seconds, served.get(dir).copied().unwrap_or(0))
+            };
+            let mut least = used(oldest.dir.as_ref()?);
+            for (index, name) in left.iter().enumerate() {
+                // Strictly less: among equals the oldest keeps the turn.
+                if let Some(uses) = name.dir.as_ref().map(used).filter(|uses| *uses < least) {
+                    (next, least) = (index, uses);
+                }
+            }
+        }
+        let name = left.remove(next);
+        if let Some(dir) = name.dir {
+            *served.entry(dir).or_default() += 1;
+        }
+        Some(name)
+    })
+}
+
+/// The ticket whose turn a free normal slot is.
 pub fn pick<'a>(
     tickets: &'a [TicketView],
     usage: Option<&HashMap<DirKey, f64>>,
     now_epoch: f64,
 ) -> Option<&'a TicketName> {
-    let oldest = &tickets.first()?.name;
-    if oldest.dir.is_none() || oldest.waited_seconds(now_epoch) > LONGEST_WAIT_SECONDS {
-        return Some(oldest);
-    }
-    let used = |name: &TicketName| name.dir.and_then(|dir| usage?.get(&dir).copied()).unwrap_or(0.0);
-    let mut least = oldest;
-    for ticket in tickets.iter().filter(|ticket| ticket.name.dir.is_some()) {
-        // Strictly less: among equals the oldest keeps the turn.
-        if used(&ticket.name) < used(least) {
-            least = &ticket.name;
-        }
-    }
-    Some(least)
+    in_order(tickets, usage, now_epoch).next()
 }
 
 /// The oldest ticket, in any lane, of the jobs that may borrow the slot of `lender`.
@@ -62,6 +83,20 @@ mod tests {
         let tickets = [ticket(30.0, Some("big"), 1), ticket(20.0, Some("small"), 2), ticket(10.0, Some("new"), 3)];
         assert_eq!(picked(&tickets, Some(&usage(&[("big", 900.0), ("small", 30.0)]))), 3);
         assert_eq!(picked(&tickets, Some(&usage(&[("big", 900.0), ("small", 30.0), ("new", 31.0)]))), 2);
+    }
+
+    #[test]
+    fn equally_used_directories_take_turns_and_a_less_used_one_goes_first() {
+        let tickets = [
+            ticket(50.0, Some("a"), 1),
+            ticket(40.0, Some("a"), 2),
+            ticket(30.0, Some("b"), 3),
+            ticket(20.0, None, 4),
+            ticket(10.0, Some("new"), 5),
+        ];
+        let usage = usage(&[("a", 5.0), ("b", 5.0)]);
+        let order: Vec<u32> = in_order(&tickets, Some(&usage), NOW).map(|name| name.pid).collect();
+        assert_eq!(order, [5, 1, 3, 2, 4]);
     }
 
     #[test]

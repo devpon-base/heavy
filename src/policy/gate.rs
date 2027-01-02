@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use super::{Machine, Seen, SlotState, View};
+use super::{Machine, Seen, SlotState, View, room};
 use crate::config::{Policy, Rank, Thresholds};
 use crate::model::{JobId, Lane, SlotIndex};
 
@@ -14,13 +14,26 @@ pub fn next_rank(view: &View, policy: &Policy) -> usize {
     1 + policy.layout.extra().filter(may_be_busy).count()
 }
 
+/// The load per core under which the first extra job may share busy cores. Other programs can keep every core busy for
+/// hours, and short jobs still get past long ones that way.
+const MOST_SHARED_LOAD: f64 = 2.0;
+
+pub fn shares_cores(view: &View, policy: &Policy, cores: f64) -> bool {
+    next_rank(view, policy) == 1 && view.machine.load1.is_some_and(|load| load < MOST_SHARED_LOAD * cores)
+}
+
 /// Whether one more extra job may start now.
 ///
-/// The first rank is the one extra slot of the first version of heavy, and only its own limits count. A start
+/// By default that goes by what the jobs need and the machine has left. With limits of the user's own, the first
+/// rank is the one extra slot of the first version of heavy, and only its own limits count. A start
 /// at a higher rank must meet the limits of every rank up to its own, with the jobs that just started counted
 /// as if they used their share already, and must come `settle_seconds` after the last start of an extra.
 pub fn has_room(view: &View, policy: &Policy) -> bool {
     let rank = next_rank(view, policy);
+    if policy.by_room {
+        return rank <= usize::from(policy.layout.extra)
+            && view.room.as_ref().is_some_and(|room| room::fits(view, room));
+    }
     let Some(ranks) = policy.ranks.get(..rank) else {
         return false;
     };
@@ -145,6 +158,7 @@ mod tests {
                 rank(1.33, 50.0, 0.33, 1_638_400.0),
                 rank(1.0, 55.0, 0.39, 1_638_400.0),
             ],
+            by_room: false,
             settle_seconds: 2.0,
             ramp: Ramp { seconds: 10.0, idle_share: 0.1, free_percent: 2.0 },
             overload: Thresholds { max_load: 40.0, min_free_percent: 10.0 },
@@ -155,7 +169,7 @@ mod tests {
 
     fn started(seconds_ago: f64) -> SlotState {
         let start = StartId(((NOW - seconds_ago) * 1e9) as u64);
-        SlotState::Busy { job: Some(JobId { slot: SlotIndex(0), pid: 1, start: Some(start) }), dir: None }
+        SlotState::Busy { job: Some(JobId { slot: SlotIndex(0), pid: 1, start: Some(start) }), dir: None, demand: None }
     }
 
     /// Both base slots busy for a long time, then `extras` as given, on an idle machine.
@@ -176,6 +190,7 @@ mod tests {
                 idle_share: Some(0.9),
                 swap_in_bytes: Some(0.0),
             },
+            room: None,
             last_extra_start: None,
         }
     }
@@ -191,6 +206,41 @@ mod tests {
         assert!(!has_room(&view, &policy()));
         view.machine = Machine { load1: None, free_percent: Some(90.0), ..view.machine };
         assert!(!has_room(&view, &policy()));
+    }
+
+    #[test]
+    fn by_room_the_fit_and_the_count_of_extras_decide_and_no_rank_does() {
+        let mut policy = Policy { by_room: true, ranks: Vec::new(), ..policy() };
+        let mut view = view(&[started(0.0)]);
+        view.machine = Machine::default();
+        assert!(!has_room(&view, &policy), "nobody measured the room");
+        let room = room::Room {
+            mine: Default::default(),
+            learned: Default::default(),
+            cores: 8.0,
+            shares_cores: false,
+            memory_bytes: 1 << 33,
+            headroom_bytes: 1 << 33,
+            rates: Some(room::Rates { over_seconds: 1.0, idle_cores: 8.0, swap_in_bytes: 0.0, stalled_share: 0.0 }),
+            calm_seconds: None,
+            footprints: Vec::new(),
+        };
+        view.room = Some(room);
+        assert!(has_room(&view, &policy));
+        policy.layout.extra = 1;
+        assert!(!has_room(&view, &policy), "the one extra slot is taken");
+    }
+
+    #[test]
+    fn the_first_extra_job_may_share_busy_cores_up_to_a_load() {
+        let mut view = view(&[SlotState::Free]);
+        view.machine.load1 = Some(15.9);
+        assert!(shares_cores(&view, &policy(), 8.0));
+        view.machine.load1 = Some(16.0);
+        assert!(!shares_cores(&view, &policy(), 8.0));
+        let mut beside = self::view(&[started(900.0)]);
+        beside.machine.load1 = Some(1.0);
+        assert!(!shares_cores(&beside, &policy(), 8.0));
     }
 
     #[test]

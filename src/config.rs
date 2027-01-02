@@ -80,9 +80,12 @@ pub struct Ramp {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Policy {
     pub layout: Layout,
-    /// One entry per extra slot. The rank of a start is one more than the extras in use, whatever their
+    /// One entry per extra slot, or none when they open by room. The rank of a start is one more than the extras in use, whatever their
     /// index, so the entries can ask for more room as more extras run.
     pub ranks: Vec<Rank>,
+    /// Whether an extra slot opens by what the jobs need and the machine has left, and not by `ranks`: so it is until the
+    /// user sets a limit of a rank, the settle time or the ramp.
+    pub by_room: bool,
     /// The least time between a start at rank 2 or higher and the last start of any extra: the readings
     /// need that long to show what the last start costs.
     pub settle_seconds: f64,
@@ -96,9 +99,9 @@ pub struct Policy {
 }
 
 impl Policy {
-    /// Whether a rank has a limit on a rate, which a waiter measures between two of its looks.
+    /// Whether a rule has a limit on a rate, which a waiter measures between two of its looks.
     pub fn asks_for_rates(&self) -> bool {
-        self.ranks.iter().any(|rank| rank.min_idle_share > 0.0 || rank.max_swap_in_bytes.is_finite())
+        self.by_room || self.ranks.iter().any(|rank| rank.min_idle_share > 0.0 || rank.max_swap_in_bytes.is_finite())
     }
 }
 
@@ -113,7 +116,7 @@ pub struct Restartable {
 pub struct Config {
     pub policy: Policy,
     pub short_seconds: f64,
-    /// Whether a restartable check whose last run was short goes to the short lane unasked.
+    /// Whether a restartable check whose last runs were short goes to the short lane unasked.
     pub auto_short: bool,
     pub wrappers: Vec<String>,
     /// With a variable of such a name set, a test can write to a database that outlives it.
@@ -168,11 +171,17 @@ const DEFAULT_RANKS: [FileRank; 4] = [
     FileRank { load_per_core: 1.0, min_free_percent: 55.0, min_idle_share: 0.39, max_swap_in_kib: SWAP_IN_KIB },
 ];
 
+/// The extra slots as the file gives them: how many, or each with limits of its own.
+enum FileExtra {
+    Count(usize),
+    Ranks(Vec<FileRank>),
+}
+
 /// What the file may set. Every field is optional.
 #[derive(Default)]
 struct FileValues {
     slots: Option<u16>,
-    extra: Option<Vec<FileRank>>,
+    extra: Option<FileExtra>,
     settle_seconds: Option<f64>,
     ramp_seconds: Option<f64>,
     ramp_cores: Option<f64>,
@@ -264,9 +273,23 @@ pub fn load(file: Option<&str>, env: impl Fn(&str) -> Option<String>, cores: u32
         })
         .collect();
     restartable.extend(values.restartable);
-    let mut ranks: Vec<Rank> = values
-        .extra
-        .unwrap_or_else(|| DEFAULT_RANKS.to_vec())
+    let sets_a_limit = matches!(values.extra, Some(FileExtra::Ranks(_)))
+        || env_max_load.or(env_min_free).or(values.settle_seconds).is_some()
+        || values.ramp_seconds.or(values.ramp_cores).or(values.ramp_memory_percent).is_some();
+    let (extra, ranks) = match values.extra {
+        Some(FileExtra::Ranks(ranks)) => (ranks.len(), ranks),
+        Some(FileExtra::Count(count)) if sets_a_limit => {
+            let most = DEFAULT_RANKS.len();
+            if count > most {
+                problems.push(format!("extra = {count} gives {most} slots, because a limit that is set here turns on the built-in limits, and there are {most} of them"));
+            }
+            let ranks: Vec<FileRank> = DEFAULT_RANKS.into_iter().take(count).collect();
+            (ranks.len(), ranks)
+        }
+        None if sets_a_limit => (DEFAULT_RANKS.len(), DEFAULT_RANKS.to_vec()),
+        count => (if let Some(FileExtra::Count(count)) = count { count } else { MAX_EXTRA }, Vec::new()),
+    };
+    let mut ranks: Vec<Rank> = ranks
         .into_iter()
         .map(|rank| Rank {
             max_load: rank.load_per_core * cores,
@@ -283,8 +306,9 @@ pub fn load(file: Option<&str>, env: impl Fn(&str) -> Option<String>, cores: u32
     }
     let config = Config {
         policy: Policy {
-            layout: Layout { slots: env_slots.or(values.slots).unwrap_or(4), extra: ranks.len() as u16 },
+            layout: Layout { slots: env_slots.or(values.slots).unwrap_or(4), extra: extra as u16 },
             ranks,
+            by_room: !sets_a_limit,
             settle_seconds: values.settle_seconds.unwrap_or(2.0),
             ramp: Ramp {
                 seconds: values.ramp_seconds.unwrap_or(10.0),
@@ -337,7 +361,7 @@ fn parse_file(text: &str) -> (FileValues, Vec<String>) {
         values.never_restart_env = top.pattern("never_restart_env");
     }
     // A table of ranks that is wrong opens no extra slot, because what is left of it could ask for less room.
-    values.extra = table.remove("extra").map(|extra| parse_ranks(extra, &mut problems).unwrap_or_default());
+    values.extra = table.remove("extra").map(|extra| parse_ranks(extra, &mut problems).unwrap_or(FileExtra::Count(0)));
     if let Some(mut ramp) = take_table(&mut table, "ramp", &mut problems) {
         let mut reader = Reader { table: &mut ramp, path: "ramp.", problems: &mut problems };
         values.ramp_seconds = reader.number("seconds", 0.0);
@@ -413,17 +437,15 @@ fn parse_file(text: &str) -> (FileValues, Vec<String>) {
     (values, problems)
 }
 
-/// `extra` is a count, which takes that many ranks from the start of the built-in table, or `[[extra]]`
-/// entries, one per rank, each with its own limits.
-fn parse_ranks(extra: toml::Value, problems: &mut Vec<String>) -> Option<Vec<FileRank>> {
+/// `extra` is a count, or `[[extra]]` entries, one per rank, each with its own limits.
+fn parse_ranks(extra: toml::Value, problems: &mut Vec<String>) -> Option<FileExtra> {
     let entries = match extra {
         toml::Value::Integer(count) => {
-            let ranks = usize::try_from(count).ok().and_then(|count| DEFAULT_RANKS.get(..count));
-            if ranks.is_none() {
-                let most = DEFAULT_RANKS.len();
-                problems.push(format!("extra must be a whole number from 0 to {most}, or [[extra]] entries"));
+            let count = usize::try_from(count).ok().filter(|count| *count <= MAX_EXTRA);
+            if count.is_none() {
+                problems.push(format!("extra must be a whole number from 0 to {MAX_EXTRA}, or [[extra]] entries"));
             }
-            return ranks.map(<[FileRank]>::to_vec);
+            return count.map(FileExtra::Count);
         }
         toml::Value::Array(entries) if entries.len() <= MAX_EXTRA => entries,
         _ => {
@@ -452,7 +474,7 @@ fn parse_ranks(extra: toml::Value, problems: &mut Vec<String>) -> Option<Vec<Fil
             _ => problems.push(format!("{path}load_per_core and {path}min_free_percent must both be set")),
         }
     }
-    (problems.len() == problems_before).then_some(ranks)
+    (problems.len() == problems_before).then_some(FileExtra::Ranks(ranks))
 }
 
 fn take_table(table: &mut toml::Table, key: &str, problems: &mut Vec<String>) -> Option<toml::Table> {
@@ -544,8 +566,13 @@ impl Loaded {
         line("auto_short", config.auto_short.to_string(), source("auto_short"));
         line("wrappers", format!("{:?}", config.wrappers), source("wrappers"));
         line("never_restart_env", format!("{:?}", config.never_restart_env.as_str()), source("never_restart_env"));
-        if policy.ranks.is_empty() {
-            line("extra", "[]".to_owned(), source("extra"));
+        let most = policy.layout.extra;
+        if policy.by_room || most == 0 {
+            line(
+                "extra",
+                if most == 0 { "0".to_owned() } else { format!("{most}, while the next job fits") },
+                source("extra"),
+            );
         }
         for (index, rank) in policy.ranks.iter().enumerate() {
             let number = index + 1;
@@ -563,10 +590,12 @@ impl Loaded {
             }
             line(&format!("extra.{number}"), limits, source("extra"));
         }
-        line("settle_seconds", policy.settle_seconds.to_string(), source("settle_seconds"));
-        line("ramp.seconds", policy.ramp.seconds.to_string(), source("ramp.seconds"));
-        line("ramp.cores", (policy.ramp.idle_share * self.cores).to_string(), source("ramp.cores"));
-        line("ramp.memory_percent", policy.ramp.free_percent.to_string(), source("ramp.memory_percent"));
+        if !policy.by_room {
+            line("settle_seconds", policy.settle_seconds.to_string(), source("settle_seconds"));
+            line("ramp.seconds", policy.ramp.seconds.to_string(), source("ramp.seconds"));
+            line("ramp.cores", (policy.ramp.idle_share * self.cores).to_string(), source("ramp.cores"));
+            line("ramp.memory_percent", policy.ramp.free_percent.to_string(), source("ramp.memory_percent"));
+        }
         let load_per_core = policy.overload.max_load / self.cores;
         line("overload.load_per_core", load_per_core.to_string(), source("overload.load_per_core"));
         line(
@@ -622,6 +651,9 @@ mod tests {
     fn defaults_hold_without_a_file() {
         let loaded = load(None, no_env, 18);
         let policy = loaded.config.policy;
+        assert_eq!(policy.layout, Layout { slots: 4, extra: 16 });
+        assert!(policy.by_room && policy.ranks.is_empty());
+        let policy = load(Some("settle_seconds = 2"), no_env, 18).config.policy;
         assert_eq!(policy.layout, Layout { slots: 4, extra: 4 });
         let first =
             Rank { max_load: 36.0, min_free_percent: 30.0, min_idle_share: 0.0, max_swap_in_bytes: f64::INFINITY };
@@ -670,15 +702,19 @@ mod tests {
         };
         let loaded = load(None, env, 2);
         assert_eq!((loaded.config.policy.layout.slots, loaded.config.short_seconds), (4, 120.0));
-        assert_eq!(loaded.config.policy.ranks[0].max_load, 4.0);
+        assert!(loaded.config.policy.by_room);
         assert_eq!(loaded.problems.len(), 2, "{:?}", loaded.problems);
     }
 
     #[test]
     fn extra_is_a_count_of_built_in_ranks_or_a_table_of_its_own() {
-        let ranks = |file: &str| load(Some(file), no_env, 10).config.policy.ranks;
-        assert!(ranks("extra = 0").is_empty() && ranks("extra = []").is_empty());
-        assert_eq!(ranks("extra = 2"), load(None, no_env, 10).config.policy.ranks[..2]);
+        let policy = |file: &str| load(Some(file), no_env, 10).config.policy;
+        let ranks = |file: &str| policy(file).ranks;
+        assert_eq!([0, 2, 16].map(|count| policy(&format!("extra = {count}")).layout.extra), [0, 2, 16]);
+        assert_eq!(policy("extra = []").layout.extra, 0);
+        assert_eq!(ranks("extra = 2\nsettle_seconds = 1"), ranks("settle_seconds = 1")[..2]);
+        let too_many = load(Some("extra = 8\nsettle_seconds = 1"), no_env, 10);
+        assert_eq!((too_many.config.policy.layout.extra, too_many.problems.len()), (4, 1));
         let own = ranks(
             "[[extra]]\nload_per_core = 1\nmin_free_percent = 40\n\
              [[extra]]\nload_per_core = 0.5\nmin_free_percent = 60\nmin_idle_share = 0.5\nmax_swap_in_kib_per_second = 8\n",
@@ -688,10 +724,23 @@ mod tests {
         let second = Rank { max_load: 5.0, min_free_percent: 60.0, min_idle_share: 0.5, max_swap_in_bytes: 8192.0 };
         assert_eq!(own, [first, second]);
         for wrong in
-            ["extra = 5", "extra = -1", "extra = 'two'", "[[extra]]\nload_per_core = 1\n", "[[extra]]\nlaod = 1\n"]
+            ["extra = 17", "extra = -1", "extra = 'two'", "[[extra]]\nload_per_core = 1\n", "[[extra]]\nlaod = 1\n"]
         {
             assert!(!load(Some(wrong), no_env, 10).file_is_valid, "{wrong}");
         }
+    }
+
+    #[test]
+    fn any_limit_of_the_users_own_turns_the_room_rule_off() {
+        let by_room = |file: &str| load(Some(file), no_env, 10).config.policy.by_room;
+        assert!(by_room("") && by_room("extra = 2") && by_room("slots = 6"));
+        for own in
+            ["[[extra]]\nload_per_core = 1\nmin_free_percent = 40\n", "settle_seconds = 1", "ramp = { cores = 1 }"]
+        {
+            assert!(!by_room(own), "{own}");
+        }
+        let env = |name: &str| (name == "HEAVY_MAX_LOAD").then(|| "0".to_owned());
+        assert!(!load(None, env, 10).config.policy.by_room);
     }
 
     #[test]

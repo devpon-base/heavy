@@ -7,15 +7,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::config::Policy;
 use crate::message::say;
-use crate::model::{DirKey, JobId, Lane, QueueId, ResourceName, SlotIndex, SlotNeed, TicketName};
+use crate::model::{Demand, DirKey, JobId, Lane, QueueId, ResourceName, SlotIndex, SlotNeed, TicketName};
 use crate::policy::{
-    Decision, Machine, Pace, QueueView, ResourceView, SlotState, TicketStep, Turn, View, Waiter, decide, gate,
+    Decision, LONGEST_PAUSE, Machine, QueueView, ResourceView, SlotState, TicketStep, Turn, View, Waiter, decide, gate,
+    pause_behind,
 };
 use crate::store::{LockState, Observer, Store, Ticket, clear_holder, write_extra_start};
 use crate::sys;
 
-const FAST_LOOK: Duration = Duration::from_millis(50);
-const SLOW_LOOK: Duration = Duration::from_secs(1);
 /// A nested job that waited this long while no slot changed hands may be waiting for a job that waits for it.
 const STALLED_LOAN: Duration = Duration::from_secs(600);
 
@@ -29,6 +28,9 @@ pub struct Grant {
     pub lender: Option<JobId>,
     /// For an extra slot, how many extra jobs ran when this one started, itself included.
     pub rank: Option<usize>,
+    /// The lock that lets one extra job start at a time. Whoever names the job in its slot drops this after, so
+    /// the next one to start counts this job's demand.
+    pub starting: Option<File>,
 }
 
 /// Every lock a job runs under. Dropping it clears each file's text, then closes it, which frees the lock.
@@ -48,6 +50,8 @@ impl Drop for Held {
 
 pub struct Acquired {
     pub held: Held,
+    /// For the user of a job that waited. To be told once no lock is held that others need soon: stderr can block.
+    pub news: Option<String>,
     pub turn: Turn,
     /// Seconds an overloaded machine kept a free slot closed to this job.
     pub held_seconds: f64,
@@ -64,6 +68,7 @@ pub struct Want<'a> {
     pub may_wait_for_resources: bool,
     pub directory: DirKey,
     pub tree_hidden: bool,
+    pub demand: Demand,
 }
 
 pub fn now_ns() -> u64 {
@@ -82,6 +87,8 @@ pub fn acquire(store: &Store, policy: &Policy, want: &Want) -> io::Result<Acquir
         resource_ticket: None,
         lane_ticket: None,
         seen: Default::default(),
+        demand: want.demand,
+        measures_room: true,
     };
     // One arrival time in every line, so all lines order two waiters the same way. Kept until the job may run.
     let mut resource_tickets = Vec::new();
@@ -144,13 +151,11 @@ pub fn acquire(store: &Store, policy: &Policy, want: &Want) -> io::Result<Acquir
             held_seconds += last_look.elapsed().as_secs_f64();
         }
         last_look = Instant::now();
-        let pace = match decide(&view, &me, policy) {
+        let pause = match decide(&view, &me, policy) {
             Decision::Try { loan, slots, turn } => {
                 let taken = take(store, policy, &me, &mut observer, lender.filter(|_| loan), &slots, turn);
                 if let Some((held, turn)) = taken.or_else(|error| trouble.note(error).map(|()| None))? {
-                    if told {
-                        say(&got_message(&held, waited_since.elapsed()));
-                    }
+                    let news = told.then(|| got_message(&held, waited_since.elapsed()));
                     let turn = match &held.grant {
                         Some(grant)
                             if me
@@ -162,19 +167,20 @@ pub fn acquire(store: &Store, policy: &Policy, want: &Want) -> io::Result<Acquir
                         }
                         _ => turn,
                     };
-                    return Ok(Acquired { held, turn, held_seconds, machine: view.machine });
+                    return Ok(Acquired { held, news, turn, held_seconds, machine: view.machine });
                 }
                 if want.slot != SlotNeed::Shared && lane_ticket.is_none() {
                     publish(&mut me, &mut lane_ticket).or_else(|error| trouble.note(error))?;
                 }
-                Pace::Fast
+                // Another process was faster, and may have left the next free slot to this one.
+                pause_behind(0)
             }
             Decision::Wait { lane_ticket: TicketStep::Keep | TicketStep::Withdraw, .. }
                 if !want.may_wait_for_resources && !resources_are_free(&view) =>
             {
                 return Err(io::Error::new(ErrorKind::WouldBlock, busy_message(want)));
             }
-            Decision::Wait { pace, lane_ticket: step } => {
+            Decision::Wait { pause, lane_ticket: step } => {
                 match step {
                     TicketStep::Keep => {}
                     TicketStep::Publish => {
@@ -185,7 +191,7 @@ pub fn acquire(store: &Store, policy: &Policy, want: &Want) -> io::Result<Acquir
                         me.lane_ticket = None;
                     }
                 }
-                pace
+                pause
             }
         };
         if !told {
@@ -207,10 +213,8 @@ pub fn acquire(store: &Store, policy: &Policy, want: &Want) -> io::Result<Acquir
                 "waited 10 minutes for the slot of the job around this one while no slot changed hands: if that job waits for this one, neither can go on",
             );
         }
-        std::thread::sleep(match pace {
-            Pace::Fast => FAST_LOOK,
-            Pace::Slow => SLOW_LOOK,
-        });
+        me.measures_room = pause < LONGEST_PAUSE;
+        std::thread::sleep(pause);
     }
 }
 
@@ -237,23 +241,29 @@ fn take(
     }
     if let Some((lender, lock)) = loan_of.and_then(|lender| Some((lender, store.borrow(lender)?))) {
         return Ok(Some((
-            Held { grant: Some(Grant { slot: lender.slot, lock, lender: Some(lender), rank: None }), resources },
+            Held {
+                grant: Some(Grant { slot: lender.slot, lock, lender: Some(lender), rank: None, starting: None }),
+                resources,
+            },
             Turn::Loan,
         )));
     }
     let mut failed = None;
     for slot in slots {
-        let taken = if store.layout.extra().any(|extra| extra == *slot) {
+        let is_extra = store.layout.extra().any(|extra| extra == *slot);
+        let taken = if is_extra {
             take_extra(store, policy, me, observer, *slot)
         } else {
-            store.take(&store.slot_path(*slot)).map(|lock| lock.map(|lock| (lock, None)))
+            let grant = |lock| Grant { slot: *slot, lock, lender: None, rank: None, starting: None };
+            store.take(&store.slot_path(*slot)).map(|lock| lock.map(grant))
         };
         match taken {
-            Ok(Some((lock, rank))) => {
+            Ok(Some(grant)) => {
                 store.renew_loan(*slot);
-                let grant = Grant { slot: *slot, lock, lender: None, rank };
                 return Ok(Some((Held { grant: Some(grant), resources }, turn)));
             }
+            // No room, or another extra job starts now: that holds for every other extra slot too.
+            Ok(None) if is_extra => break,
             Ok(None) => {}
             // A sandbox can deny a slot that no job used yet. The others are still there.
             Err(error)
@@ -299,11 +309,12 @@ fn take_extra(
     me: &Waiter,
     observer: &mut Observer,
     slot: SlotIndex,
-) -> io::Result<Option<(File, Option<usize>)>> {
-    // Its holder is between two lines of this function, so a waiter that finds it taken looks again soon.
+) -> io::Result<Option<Grant>> {
+    // Its holder keeps it until it has named its job, so a waiter that finds it taken looks again soon.
     let Some(extras) = store.take(&store.extras_path())? else {
         return Ok(None);
     };
+    observer.read_memory_again();
     let view = observer.view(me);
     if !gate::open_slots(&view, me.lane, policy).contains(&slot) {
         return Ok(None);
@@ -312,7 +323,8 @@ fn take_extra(
         return Ok(None);
     };
     write_extra_start(&extras, now_ns());
-    Ok(Some((lock, Some(gate::next_rank(&view, policy)))))
+    let rank = Some(gate::next_rank(&view, policy));
+    Ok(Some(Grant { slot, lock, lender: None, rank, starting: Some(extras) }))
 }
 
 fn resources_are_free(view: &View) -> bool {

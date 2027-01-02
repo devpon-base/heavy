@@ -3,14 +3,15 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Duration;
 
-use crate::model::{DirKey, JobId, Lane, Pid, ResourceName, SlotIndex, SlotNeed, TicketName};
+use crate::model::{Demand, DirKey, JobId, Lane, Pid, ResourceName, SlotIndex, SlotNeed, TicketName};
 
 mod decide;
 pub mod gate;
+pub mod room;
 pub mod turn;
 pub mod usage;
 
-pub use decide::decide;
+pub use decide::{LONGEST_PAUSE, decide, pause_behind};
 
 /// One look at the directory and the machine. It is stale the moment it is built.
 #[derive(Clone, Debug)]
@@ -28,6 +29,8 @@ pub struct View {
     /// Seconds of normal slot per directory in the last hour. `None` when the log cannot be read.
     pub usage: Option<HashMap<DirKey, f64>>,
     pub machine: Machine,
+    /// What the room for this waiter's job goes by. `None` when the machine cannot be read, or nobody asked.
+    pub room: Option<room::Room>,
     /// When the last job in an extra slot started, in seconds since the epoch and never after `now_epoch`.
     pub last_extra_start: Option<f64>,
 }
@@ -39,6 +42,8 @@ pub enum SlotState {
     Busy {
         job: Option<JobId>,
         dir: Option<DirKey>,
+        /// `None` for a holder of an older version.
+        demand: Option<Demand>,
     },
     /// A sandbox denies the lock file, so this waiter can never take the slot.
     Denied,
@@ -47,7 +52,7 @@ pub enum SlotState {
 /// The tickets of live waiters that are not suspended, oldest first.
 ///
 /// The list is complete whenever a slot is free that the waiter may use. Otherwise it may stop after the first ticket, or
-/// hold later tickets whose owners were not checked: it then only sets the pace of the next look.
+/// hold later tickets whose owners were not checked: it then only sets when the next look comes.
 #[derive(Clone, Debug, PartialEq)]
 pub enum QueueView {
     Listed(Vec<TicketView>),
@@ -116,27 +121,20 @@ pub struct Waiter {
     pub resource_ticket: Option<TicketName>,
     pub lane_ticket: Option<TicketName>,
     pub seen: BTreeMap<SlotIndex, Seen>,
+    pub demand: Demand,
+    /// Whether it asks for the room of an extra slot: all but the waiters far back in their lane do.
+    pub measures_room: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Decision {
     Wait {
-        pace: Pace,
+        /// How long until the next look.
+        pause: Duration,
         lane_ticket: TicketStep,
     },
     /// Lock every resource waited for, then the loan, then the first of `slots` that is free, or nothing at all.
-    Try {
-        loan: bool,
-        slots: Vec<SlotIndex>,
-        turn: Turn,
-    },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Pace {
-    /// This waiter is next in turn, so it looks again at once.
-    Fast,
-    Slow,
+    Try { loan: bool, slots: Vec<SlotIndex>, turn: Turn },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

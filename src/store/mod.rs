@@ -127,6 +127,7 @@ impl Store {
                 SlotState::Busy {
                     job: text.as_ref().map(|text| JobId { slot, pid: text.pid, start: text.start }),
                     dir: text.as_ref().and_then(HolderText::directory).map(|name| DirKey::of(name.as_bytes())),
+                    demand: text.as_ref().and_then(|text| text.demand),
                 }
             }
         }
@@ -191,6 +192,11 @@ pub fn write_holder(lock: &File, text: &str) -> io::Result<Option<HolderText>> {
     lock.set_len(0)?;
     lock.write_all_at(text.as_bytes(), 0)?;
     Ok(HolderText::parse(&left))
+}
+
+/// Writes over the holder's own text with one of the same length, so nobody finds the slot without a name meanwhile.
+pub fn rewrite_holder(lock: &File, text: &str) {
+    let _ = lock.write_all_at(text.as_bytes(), 0);
 }
 
 /// Notes the start of a job in an extra slot, under the lock of `extras_path`. The text has one length, so a

@@ -15,8 +15,7 @@ use heavy::config::{Layout, Policy, Ramp, Rank, Thresholds};
 use heavy::model::{DirKey, JobId, Lane, ResourceName, SlotIndex, SlotNeed, StartId, TicketName};
 use heavy::policy::usage::{Span, seconds_per_directory};
 use heavy::policy::{
-    Decision, Machine, Pace, QueueView, ResourceView, SlotState, TicketStep, TicketView, View, Waiter, decide, gate,
-    turn,
+    Decision, Machine, QueueView, ResourceView, SlotState, TicketStep, TicketView, View, Waiter, decide, gate, turn,
 };
 
 const TICK: Duration = Duration::from_millis(50);
@@ -142,6 +141,7 @@ impl World {
                     start: self.start_of(*holder),
                 }),
                 dir: Some(self.actors[*holder].directory),
+                demand: None,
             },
         };
         // A waiter measures rates between two looks at least a second apart, so a newcomer has none.
@@ -165,6 +165,7 @@ impl World {
             resources: actor.me.wait_for.iter().map(line).collect(),
             usage: Some(seconds_per_directory(self.finished.iter().copied().chain(running).collect(), now_epoch)),
             machine: Machine { idle_share: rates.0, swap_in_bytes: rates.1, ..self.machine },
+            room: None,
             last_extra_start: self.last_extra_start,
         }
     }
@@ -202,8 +203,8 @@ impl World {
                 actor.next_look = view.now + TICK;
                 Step::Take { slots }
             }
-            Decision::Wait { pace, lane_ticket } => {
-                actor.next_look = view.now + if pace == Pace::Fast { TICK } else { SLOW_LOOK };
+            Decision::Wait { pause, lane_ticket } => {
+                actor.next_look = view.now + pause;
                 match lane_ticket {
                     TicketStep::Keep => Step::Nothing,
                     TicketStep::Publish => Step::Publish,
@@ -420,6 +421,8 @@ fn actor(random: &mut Random, number: u32, mixed: bool, arrivals_end: Duration, 
             resource_ticket: None,
             lane_ticket: None,
             seen: BTreeMap::new(),
+            demand: Default::default(),
+            measures_room: true,
         },
         published: 0,
         free_looks: BTreeMap::new(),
@@ -439,6 +442,7 @@ fn schedule(seed: u64) {
                 max_swap_in_bytes: f64::INFINITY,
             })
             .collect(),
+        by_room: false,
         settle_seconds: SETTLE_SECONDS,
         ramp: Ramp { seconds: 10.0, idle_share: 0.1, free_percent: 2.0 },
         overload: Thresholds { max_load: 16.0, min_free_percent: 10.0 },

@@ -12,14 +12,15 @@ use std::time::{Duration, Instant};
 use crate::acquire::{Acquired, Held, Want, acquire, now_ns};
 use crate::classify::{self, Files};
 use crate::config::Config;
-use crate::journal::{self, Row};
+use crate::journal::{self, PastRun, Row};
 use crate::message::say;
 use crate::model::{
-    DirKey, HeldBy, HolderText, JobId, Lane, Nesting, Pid, Place, Plan, Request, ResourceName, SlotNeed, StartId,
+    Demand, DirKey, HeldBy, HolderText, JobId, Lane, Nesting, Pid, Place, Plan, Request, ResourceName, SlotNeed,
+    StartId,
 };
 use crate::place::{self, HELD_ENV, Inherited, LENDER_ENV, RESOURCES_ENV};
 use crate::policy::SlotState;
-use crate::store::{Store, epoch_seconds, write_holder};
+use crate::store::{Store, epoch_seconds, rewrite_holder, write_holder};
 use crate::sys::{self, Exit};
 
 const STOP_GRACE: Duration = Duration::from_secs(10);
@@ -28,6 +29,10 @@ pub const NOT_FOUND: i32 = 127;
 pub const CANNOT_EXECUTE: i32 = 126;
 pub const CANNOT_QUEUE: i32 = 125;
 pub const CUT_FOR_GOOD: i32 = 124;
+/// A stopped check costs the whole limit, so one long run among the last few keeps a command out of the short lane.
+const RUNS_TO_JUDGE_BY: usize = 5;
+/// When the memory of a job is read after its start, and then once in every last step: many jobs peak early.
+const MEASURE_AFTER: [Duration; 3] = [Duration::from_millis(50), Duration::from_millis(250), Duration::from_secs(1)];
 
 pub struct Context<'a> {
     pub config: &'a Config,
@@ -53,6 +58,8 @@ pub fn run(context: &Context, request: &Request) -> i32 {
     let mut lane = request.lane;
     let key =
         context.directory.map(|directory| classify::command_key(directory, &request.argv, context.files).to_string());
+    let group = context.directory.map(|directory| classify::group_key(directory, &request.program, context.files));
+    let mut known = None;
     let mut first = true;
     loop {
         let (slot, wait_for, may_wait) = match Plan::of(&request.needs, &nesting) {
@@ -65,15 +72,23 @@ pub fn run(context: &Context, request: &Request) -> i32 {
             && slot != SlotNeed::Shared
             && is_known_short(context, request, key.as_deref(), &nesting)
         {
-            say("its last run was short, so it goes to the short lane");
+            say("its last runs were short, so it goes to the short lane");
             lane = Lane::Short;
         }
         first = false;
+        let (demand, grows_for) = *known.get_or_insert_with(|| {
+            let log = context.store.log_path();
+            let known = group.and_then(|group| journal::forecast(&log, group, journal::HISTORY_LOG_BYTES));
+            let (forecast, grows_for) = known.unzip();
+            (Demand { group, forecast, is_past_peak: false }, grows_for)
+        });
         let job = Job {
             context,
             request,
             lane,
             key: key.as_deref().unwrap_or(""),
+            demand,
+            grows_for,
             nesting: &nesting,
             slot,
             wait_for: &wait_for,
@@ -127,10 +142,13 @@ fn is_known_short(context: &Context, request: &Request, key: Option<&str>, nesti
             && !sys::stdin_reads_once()
             && !nesting.tree_hidden
             && !sys::all_pids().is_empty();
-    // Half the limit leaves room for a busier machine than at the last run.
-    can_start_again
-        && journal::last_run(&context.store.log_path(), key)
-            .is_some_and(|last| last.exit == 0 && !last.cut && last.ran <= context.config.short_seconds / 2.0)
+    if !can_start_again {
+        return false;
+    }
+    // Half the limit leaves room for a busier machine than at the runs before.
+    let was_short = |run: &PastRun| !run.cut && run.ran <= context.config.short_seconds / 2.0;
+    let runs = journal::past_runs(&context.store.log_path(), key, RUNS_TO_JUDGE_BY);
+    runs.first().is_some_and(|last| last.exit == 0) && runs.iter().all(was_short)
 }
 
 struct Job<'a> {
@@ -138,6 +156,9 @@ struct Job<'a> {
     request: &'a Request,
     lane: Lane,
     key: &'a str,
+    demand: Demand,
+    /// The age by which each of the last runs was done with much memory.
+    grows_for: Option<Duration>,
     nesting: &'a Nesting,
     slot: SlotNeed,
     wait_for: &'a BTreeSet<ResourceName>,
@@ -155,8 +176,9 @@ impl Job<'_> {
             may_wait_for_resources: self.may_wait,
             directory: DirKey::of(request.directory_name.as_bytes()),
             tree_hidden: self.nesting.tree_hidden,
+            demand: self.demand,
         };
-        let Acquired { held, turn, held_seconds, machine } = match acquire(store, &config.policy, &want) {
+        let Acquired { mut held, news, turn, held_seconds, machine } = match acquire(store, &config.policy, &want) {
             Ok(acquired) => acquired,
             Err(error) if error.kind() == ErrorKind::WouldBlock => {
                 say(&error.to_string());
@@ -174,14 +196,16 @@ impl Job<'_> {
         let (started, started_epoch, start_ns) = (Instant::now(), epoch_seconds(), now_ns());
         let me = sys::own_pid();
         let directory = request.directory_name.to_string_lossy();
-        let text = HolderText::format(
-            me,
-            &sys::clock_text(),
-            &directory,
-            &classify::lossy_words(&request.argv).join(" "),
-            start_ns,
-        );
+        let (clock, words) = (sys::clock_text(), classify::lossy_words(&request.argv).join(" "));
+        let text_with = |demand| HolderText::format(me, &clock, &directory, &words, start_ns, Some(demand));
+        let text = text_with(self.demand);
         self.name_the_holder(&held, &text, started_epoch);
+        if let Some(grant) = &mut held.grant {
+            grant.starting = None;
+        }
+        if let Some(news) = news {
+            say(&news);
+        }
         let beside = store
             .layout
             .all()
@@ -228,11 +252,17 @@ impl Job<'_> {
             let _ = sender.send(sys::wait_for_exit(child));
         }
         // A job can end just after the limit passed, and then it must not start again.
-        let in_time = limit.map(|limit| exits.recv_timeout(limit).or_else(|_| exits.try_recv()));
-        let (exit, cut, stopped_whole_tree) = match in_time {
-            None => (ended(exits.recv().ok()), false, true),
-            Some(Ok(exit)) => (ended(Some(exit)), false, true),
-            Some(Err(_)) => stop_tree(child, &exits),
+        let mut may_peak = held.grant.is_some();
+        let (in_time, memory) = measure_until(&exits, child, started, limit, |memory, age| {
+            if may_peak && self.is_past_peak(memory, age) {
+                may_peak = false;
+                let text = text_with(Demand { is_past_peak: true, ..self.demand });
+                held.grant.iter().for_each(|grant| rewrite_holder(&grant.lock, &text));
+            }
+        });
+        let (exit, cut, stopped_whole_tree) = match in_time.or_else(|| exits.try_recv().ok()) {
+            Some(exit) => (ended(Some(exit)), false, true),
+            None => stop_tree(child, &exits),
         };
         let ran = started.elapsed();
         let slot = match (&held.grant, self.nesting.place) {
@@ -243,11 +273,13 @@ impl Job<'_> {
         let rank = held.grant.as_ref().and_then(|grant| grant.rank);
         drop(held);
         let words = classify::lossy_words(&request.argv);
+        let group = self.demand.group.map_or(String::new(), |group| group.to_string());
         let row = Row {
             lane: if self.slot == SlotNeed::Shared { "nested" } else { self.lane.name() },
             job: words[0].rsplit('/').next().unwrap_or(""),
             program: &request.program,
             key: self.key,
+            group: &group,
             directory: &directory,
             started: started_epoch,
             waited: waited.as_secs_f64(),
@@ -261,6 +293,8 @@ impl Job<'_> {
             resources: names(self.wait_for),
             cpu_seconds: exit.cpu_seconds,
             peak_rss_mb: exit.peak_rss_mb,
+            peak_tree_mb: exit.peak_rss_mb.max(memory.peak_bytes as f64 / 1_048_576.0),
+            grew_for: memory.grew_for.as_secs_f64(),
             held_seconds,
             turn: turn.name(),
             rank,
@@ -296,6 +330,14 @@ impl Job<'_> {
         }
     }
 
+    /// Whether the job used nearly what its largest recent run did, and is so old that it will not do so again.
+    fn is_past_peak(&self, memory: &MemoryUse, age: Duration) -> bool {
+        let (Some(forecast), Some(grows_for)) = (self.demand.forecast, self.grows_for) else { return false };
+        let largest_mib = f64::from(forecast.memory_mib) / journal::FORECAST_FACTOR;
+        let peak_mib = memory.peak_bytes as f64 / 1_048_576.0;
+        peak_mib >= largest_mib * NEAR_PEAK && age > grows_for.saturating_mul(PAST_PEAK_FACTOR)
+    }
+
     /// Writes this job's text into each lock it holds. Text left in the slot is of a job whose `heavy` was
     /// killed before it could log, so that job gets its log line here.
     fn name_the_holder(&self, held: &Held, text: &str, now: f64) {
@@ -315,6 +357,52 @@ impl Job<'_> {
                 )),
             }
         }
+    }
+}
+
+/// A reading of at least this share of the peak counts as nearly the peak.
+const NEAR_PEAK: f64 = 0.8;
+/// How many times longer than before a job may take to its last peak: the running jobs may expect twice the cores.
+const PAST_PEAK_FACTOR: u32 = 2;
+
+#[derive(Default)]
+struct MemoryUse {
+    peak_bytes: u64,
+    /// The age of the job at the last reading that was nearly its peak.
+    grew_for: Duration,
+}
+
+impl MemoryUse {
+    fn add(&mut self, bytes: u64, age: Duration) {
+        self.peak_bytes = self.peak_bytes.max(bytes);
+        if bytes as f64 >= self.peak_bytes as f64 * NEAR_PEAK {
+            self.grew_for = age;
+        }
+    }
+}
+
+/// Waits for the job to end, or for its limit to pass, and reads the memory of the whole job now and then. The kernel
+/// keeps the peak of each process only, and a build is many.
+fn measure_until(
+    exits: &Receiver<std::io::Result<Exit>>,
+    child: Pid,
+    started: Instant,
+    limit: Option<Duration>,
+    mut on_look: impl FnMut(&MemoryUse, Duration),
+) -> (Option<std::io::Result<Exit>>, MemoryUse) {
+    let mut memory = MemoryUse::default();
+    let mut looks = MEASURE_AFTER.into_iter();
+    let mut next = looks.next().unwrap_or_default();
+    loop {
+        let until = limit.map_or(next, |limit| limit.min(next));
+        match exits.recv_timeout(until.saturating_sub(started.elapsed())) {
+            Ok(exit) => return (Some(exit), memory),
+            Err(_) if limit.is_some_and(|limit| started.elapsed() >= limit) => return (None, memory),
+            Err(_) => {}
+        }
+        memory.add(sys::tree_memory(&[child]).values().map(|tree| tree.all_bytes).sum(), started.elapsed());
+        on_look(&memory, started.elapsed());
+        next = looks.next().unwrap_or(started.elapsed() + MEASURE_AFTER[2]);
     }
 }
 
@@ -426,4 +514,18 @@ fn stop_tree(child: Pid, exits: &Receiver<std::io::Result<Exit>>) -> (Exit, bool
     stopped_all &= tree.known.is_empty() && !tree.may_have_lost_one;
     // What no signal could stop yet still needs its slot.
     (ended(exit.or_else(|| exits.recv().ok())), true, stopped_all)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_job_grows_until_it_last_used_nearly_its_peak() {
+        let mut memory = MemoryUse::default();
+        for (age, bytes) in [(1, 50), (2, 1000), (3, 820), (4, 300), (5, 300)] {
+            memory.add(bytes, Duration::from_secs(age));
+        }
+        assert_eq!((memory.peak_bytes, memory.grew_for.as_secs()), (1000, 3));
+    }
 }

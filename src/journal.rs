@@ -1,20 +1,27 @@
 //! The job log: one JSON line per run, appended once and never rewritten.
 
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 
-use crate::model::{HolderText, ResourceName, SlotIndex};
+use crate::model::{Forecast, GroupKey, HolderText, ResourceName, SlotIndex};
 use crate::policy::usage::{Span, WINDOW_SECONDS};
 use crate::sys;
 
 /// What usage reads first: over an hour of log at about 1,500 jobs an hour. A busier hour takes more.
 const USAGE_LOG_BYTES: u64 = 1 << 19;
 /// How far back any look goes: about ten days of a busy machine.
-const HISTORY_LOG_BYTES: u64 = 16 << 20;
+pub const HISTORY_LOG_BYTES: u64 = 16 << 20;
+/// Ten runs hold the largest one often enough: one run in twelve goes over a forecast of 1.25 times that.
+const RUNS_TO_FORECAST_BY: usize = 10;
+pub const FORECAST_FACTOR: f64 = 1.25;
+const LEAST_FORECAST_MIB: f64 = 128.0;
+const LEAST_FORECAST_CENTICORES: f64 = 25.0;
 const NAME_BYTES: usize = 32;
 pub const VERSION: u64 = 1;
 
@@ -26,6 +33,8 @@ pub struct Row<'a> {
     pub job: &'a str,
     pub program: &'a str,
     pub key: &'a str,
+    /// Empty when the working directory cannot be read.
+    pub group: &'a str,
     pub directory: &'a str,
     pub started: f64,
     pub waited: f64,
@@ -39,7 +48,12 @@ pub struct Row<'a> {
     pub free_percent: (Option<f64>, Option<f64>),
     pub resources: Vec<&'a str>,
     pub cpu_seconds: f64,
+    /// The largest single process, as the kernel counts it.
     pub peak_rss_mb: f64,
+    /// The most memory all processes of the job were seen to use together.
+    pub peak_tree_mb: f64,
+    /// The age in seconds at which the job last used nearly that much.
+    pub grew_for: f64,
     pub held_seconds: f64,
     pub turn: &'a str,
     /// For a job in an extra slot: how many extra jobs ran when it started, itself included.
@@ -85,6 +99,9 @@ impl Row<'_> {
         put("prog", json!(cut_name(self.program)));
         put("cpu", json!(tenths(self.cpu_seconds)));
         put("rss", json!(self.peak_rss_mb.round() as i64));
+        put("group", json!(self.group));
+        put("peak", json!(self.peak_tree_mb.round() as i64));
+        put("grew", json!(tenths(self.grew_for)));
         put("turn", json!(self.turn));
         put("v", json!(VERSION));
         if !self.resources.is_empty() {
@@ -170,7 +187,7 @@ impl UsageLog {
 
     /// A log that is missing or denied gives no spans: the waiter then goes by what it can see.
     pub fn spans(&mut self, now: f64) -> &[Span] {
-        let identity = std::fs::metadata(&self.path).ok().map(|log| (log.ino(), log.len()));
+        let identity = identity(&self.path);
         if identity.is_none() || identity != self.read_at {
             let text = tail_since(&self.path, now - WINDOW_SECONDS).unwrap_or_default();
             // The first line can be half a line, which then does not parse.
@@ -181,23 +198,121 @@ impl UsageLog {
     }
 }
 
-/// How the newest logged run of a command went.
+/// Changes whenever a job is logged or the log is replaced.
+fn identity(path: &Path) -> Option<(u64, u64)> {
+    std::fs::metadata(path).ok().map(|log| (log.ino(), log.len()))
+}
+
+/// How one logged run of a command went.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct LastRun {
+pub struct PastRun {
     pub exit: i64,
     pub cut: bool,
     pub ran: f64,
 }
 
-/// The newest row of the command `key`, when it is complete.
-pub fn last_run(path: &Path, key: &str) -> Option<LastRun> {
-    let text = tail(path, HISTORY_LOG_BYTES).ok()?;
-    let has_key = |line: &&[u8]| !key.is_empty() && line.windows(key.len()).any(|window| window == key.as_bytes());
-    let row = text.split(|byte| *byte == b'\n').rev().filter(has_key).find_map(|line| {
-        let row: Value = serde_json::from_slice(line).ok()?;
-        (row.get("key")?.as_str()? == key).then_some(row)
-    })?;
-    Some(LastRun { exit: row.get("exit")?.as_i64()?, cut: row.get("cut")?.as_bool()?, ran: row.get("ran")?.as_f64()? })
+/// The newest `count` runs of the command `key`, newest first. A row that is not complete is no run.
+pub fn past_runs(path: &Path, key: &str, count: usize) -> Vec<PastRun> {
+    let run = |row: &Value| {
+        Some(PastRun { exit: row["exit"].as_i64()?, cut: row["cut"].as_bool()?, ran: row["ran"].as_f64()? })
+    };
+    newest_rows(path, "key", key, count, HISTORY_LOG_BYTES, run)
+}
+
+/// Forecasts for groups that had no run yet, read again whenever a job ended.
+pub struct ForecastLog {
+    path: PathBuf,
+    read_at: Option<(u64, u64)>,
+    known: HashMap<GroupKey, Option<Forecast>>,
+}
+
+impl ForecastLog {
+    pub fn new(path: PathBuf) -> Self {
+        Self { path, read_at: None, known: HashMap::new() }
+    }
+
+    pub fn of(&mut self, groups: impl Iterator<Item = GroupKey>) -> HashMap<GroupKey, Forecast> {
+        let identity = identity(&self.path);
+        if identity != self.read_at {
+            self.known.retain(|_, forecast| forecast.is_some());
+            self.read_at = identity;
+        }
+        let known = |group| {
+            // Whoever came with such a job searched the whole log, so only the end can hold something new.
+            let read = || Some(forecast(&self.path, group, USAGE_LOG_BYTES)?.0);
+            let forecast = self.known.entry(group).or_insert_with(read);
+            Some((group, (*forecast)?))
+        };
+        groups.filter_map(known).collect()
+    }
+}
+
+/// What the next run of the group is expected to take, from its last ten, and the age by which each of them was
+/// done with much memory. `None` until one of them ended well.
+pub fn forecast(path: &Path, group: GroupKey, most_bytes: u64) -> Option<(Forecast, Duration)> {
+    let runs = newest_rows(path, "group", &group.to_string(), RUNS_TO_FORECAST_BY, most_bytes, |row| {
+        let (peak, ran) = (row["peak"].as_f64()?, row["ran"].as_f64()?);
+        let ended_well = row["exit"].as_i64()? == 0 && !row["cut"].as_bool()?;
+        let cores = (ran > 0.0).then(|| row["cpu"].as_f64().unwrap_or(0.0) / ran);
+        Some((peak, cores, ended_well, row["grew"].as_f64().unwrap_or(ran)))
+    });
+    if !runs.iter().any(|(_, _, ended_well, _)| *ended_well) {
+        return None;
+    }
+    let peak = runs.iter().map(|(peak, ..)| *peak).fold(0.0, f64::max);
+    let mut cores: Vec<f64> = runs.iter().filter_map(|(_, cores, ..)| *cores).collect();
+    cores.sort_by(f64::total_cmp);
+    let cores = if cores.is_empty() { 1.0 } else { median(&cores) };
+    let grew_for = runs.iter().map(|(.., grew_for)| *grew_for).fold(0.0, f64::max);
+    let forecast = Forecast {
+        memory_mib: (peak * FORECAST_FACTOR).ceil().max(LEAST_FORECAST_MIB) as u32,
+        centicores: (cores * 100.0).ceil().max(LEAST_FORECAST_CENTICORES) as u32,
+    };
+    Some((forecast, Duration::try_from_secs_f64(grew_for).unwrap_or(Duration::MAX)))
+}
+
+/// The newest `count` complete rows whose `field` is `value`, newest first, as far as `read` accepts them.
+fn newest_rows<T>(
+    path: &Path,
+    field: &str,
+    value: &str,
+    count: usize,
+    most_bytes: u64,
+    read: impl Fn(&Value) -> Option<T>,
+) -> Vec<T> {
+    if value.is_empty() {
+        return Vec::new();
+    }
+    let mut bytes = USAGE_LOG_BYTES;
+    loop {
+        let text = tail(path, bytes).unwrap_or_default();
+        let is_all = (text.len() as u64) < bytes || bytes >= most_bytes;
+        let found = newest_rows_in(&String::from_utf8_lossy(&text), field, value, count, &read);
+        // The newest rows are near the end of the log, so most looks stop here.
+        if is_all || found.len() >= count {
+            return found;
+        }
+        bytes = (bytes * 8).min(most_bytes);
+    }
+}
+
+fn newest_rows_in<T>(
+    text: &str,
+    field: &str,
+    value: &str,
+    count: usize,
+    read: &impl Fn(&Value) -> Option<T>,
+) -> Vec<T> {
+    let mut end = text.len();
+    let lines = std::iter::from_fn(|| {
+        let at = text[..end].rfind(value)?;
+        let start = text[..at].rfind('\n').map_or(0, |newline| newline + 1);
+        let stop = text[at..].find('\n').map_or(text.len(), |newline| at + newline);
+        end = start;
+        Some(&text[start..stop])
+    });
+    let row = |line: &str| serde_json::from_str::<Value>(line).ok().filter(|row| row[field] == value);
+    lines.filter_map(row).filter_map(|row| read(&row)).take(count).collect()
 }
 
 fn median(sorted: &[f64]) -> f64 {
@@ -384,11 +499,49 @@ mod tests {
     }
 
     #[test]
-    fn the_last_run_of_a_command_is_its_newest_complete_row() {
+    fn a_forecast_is_the_largest_of_the_last_ten_runs_once_one_ended_well() {
+        let directory = std::env::temp_dir().join(format!("heavy-forecast-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("log.jsonl");
+        let (group, other) = (GroupKey(0xabcd), GroupKey(0xabce));
+        let add = |group: GroupKey, peak: f64, cpu_seconds: f64, exit: i32| {
+            let group = group.to_string();
+            let row = Row { group: &group, peak_tree_mb: peak, cpu_seconds, ran: 10.0, exit, ..Row::default() };
+            append(&path, &row.encode(0.0)).unwrap();
+        };
+        let forecast_now =
+            || forecast(&path, group, HISTORY_LOG_BYTES).map(|(next, _)| (next.memory_mib, next.centicores));
+        assert_eq!(forecast_now(), None);
+        add(group, 800.0, 15.0, 1);
+        assert_eq!(forecast_now(), None, "a run that failed can have stopped early");
+        add(group, 200.0, 5.0, 0);
+        add(other, 4000.0, 90.0, 0);
+        assert_eq!(
+            forecast_now(),
+            Some((1000, 100)),
+            "800 MiB and a quarter more, and the median of 0.5 and 1.5 cores"
+        );
+        (0..10).for_each(|_| add(group, 40.0, 0.1, 0));
+        assert_eq!(forecast_now(), Some((128, 25)), "the large one is too long ago, and no job counts as nothing");
+        let new = GroupKey(0xabcf);
+        let row = |grew_for| Row { group: "0000abd0", peak_tree_mb: 9.0, ran: 90.0, grew_for, ..Row::default() };
+        for grew_for in [12.5, 30.0, 4.0] {
+            append(&path, &row(grew_for).encode(0.0)).unwrap();
+        }
+        assert_eq!(forecast(&path, GroupKey(0xabd0), HISTORY_LOG_BYTES).unwrap().1, Duration::from_secs(30));
+        let mut log = ForecastLog::new(path.clone());
+        assert_eq!(log.of([new].into_iter()).len(), 0);
+        add(new, 400.0, 5.0, 0);
+        assert_eq!(log.of([new].into_iter())[&new].memory_mib, 500, "a job that waits learns from one that ended");
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn the_past_runs_of_a_command_are_its_newest_complete_rows() {
         let directory = std::env::temp_dir().join(format!("heavy-journal-{}", std::process::id()));
         std::fs::create_dir_all(&directory).unwrap();
         let path = directory.join("log.jsonl");
-        assert_eq!(last_run(&path, "aaaaaaaa"), None);
+        assert_eq!(past_runs(&path, "aaaaaaaa", 5), []);
         for line in [
             r#"{"key": "aaaaaaaa", "exit": 1, "cut": false, "ran": 5}"#,
             r#"{"key": "bbbbbbbb", "exit": 0, "cut": true, "ran": 9, "dir": "aaaaaaaa"}"#,
@@ -397,9 +550,11 @@ mod tests {
         ] {
             append(&path, line).unwrap();
         }
-        assert_eq!(last_run(&path, "aaaaaaaa"), Some(LastRun { exit: 0, cut: false, ran: 7.5 }));
-        assert_eq!(last_run(&path, "bbbbbbbb"), Some(LastRun { exit: 0, cut: true, ran: 9.0 }));
-        assert_eq!(last_run(&path, "cccccccc"), None);
+        let (newest, oldest) = (PastRun { exit: 0, cut: false, ran: 7.5 }, PastRun { exit: 1, cut: false, ran: 5.0 });
+        assert_eq!(past_runs(&path, "aaaaaaaa", 5), [newest, oldest]);
+        assert_eq!(past_runs(&path, "aaaaaaaa", 1), [newest]);
+        assert_eq!(past_runs(&path, "bbbbbbbb", 5), [PastRun { exit: 0, cut: true, ran: 9.0 }]);
+        assert_eq!(past_runs(&path, "cccccccc", 5), []);
         std::fs::remove_dir_all(&directory).unwrap();
     }
 }

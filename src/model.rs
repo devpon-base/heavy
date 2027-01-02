@@ -48,6 +48,81 @@ impl fmt::Display for CommandKey {
     }
 }
 
+/// Tells the runs of one program in one directory of a repository from all others, the same in every worktree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GroupKey(pub u32);
+
+impl fmt::Display for GroupKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:08x}", self.0)
+    }
+}
+
+/// What a job is expected to take of the machine, as far as runs of its group tell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Forecast {
+    pub memory_mib: u32,
+    /// Hundredths of a core.
+    pub centicores: u32,
+}
+
+impl Forecast {
+    pub fn cores(&self) -> f64 {
+        f64::from(self.centicores) / 100.0
+    }
+}
+
+/// What a job says about its needs in the text of its slot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Demand {
+    /// `None` when its working directory cannot be read, so nothing can be told from copies of it.
+    pub group: Option<GroupKey>,
+    /// `None` when no run was known when it came.
+    pub forecast: Option<Forecast>,
+    /// Whether the job used the memory of its forecast and is done with it. Only its own `heavy` can tell: others know
+    /// neither how long the machine slept nor how much slower it ran this time.
+    pub is_past_peak: bool,
+}
+
+impl Demand {
+    /// ```
+    /// use heavy::model::{Demand, Forecast, GroupKey};
+    /// let forecast = Forecast { memory_mib: 640, centicores: 150 };
+    /// let known = Demand { group: Some(GroupKey(7)), forecast: Some(forecast), is_past_peak: false };
+    /// assert_eq!(known.to_string(), "needs 640 150 00000007 before");
+    /// assert_eq!(Demand::parse(&known.to_string()), Some(known));
+    /// assert_eq!(Demand::parse("needs 640 150 00000007 passed"), Some(Demand { is_past_peak: true, ..known }));
+    /// assert_eq!(Demand::parse("needs - - - before"), Some(Demand::default()));
+    /// ```
+    pub fn parse(line: &str) -> Option<Self> {
+        let mut words = line.strip_prefix("needs ")?.split(' ');
+        let forecast = match (words.next()?, words.next()?) {
+            ("-", "-") => None,
+            (memory, cores) => Some(Forecast { memory_mib: memory.parse().ok()?, centicores: cores.parse().ok()? }),
+        };
+        let group = match words.next()? {
+            "-" => None,
+            group => Some(GroupKey(u32::from_str_radix(group, 16).ok()?)),
+        };
+        Some(Self { group, forecast, is_past_peak: words.next()? == "passed" })
+    }
+}
+
+impl fmt::Display for Demand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.forecast {
+            Some(Forecast { memory_mib, centicores }) => write!(f, "needs {memory_mib} {centicores} ")?,
+            None => f.write_str("needs - - ")?,
+        }
+        match self.group {
+            Some(group) => group.fmt(f)?,
+            None => f.write_str("-")?,
+        }
+        // Words of one length, so the second can be written over the first while others read.
+        f.write_str(if self.is_past_peak { " passed" } else { " before" })
+    }
+}
+
 /// A named thing only one job may use at a time, such as one licensed editor or one simulator.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ResourceName(String);
@@ -211,6 +286,7 @@ pub struct HolderText {
     pub start: Option<StartId>,
     /// The first line, as `--status` and the waiting message show it.
     pub line: String,
+    pub demand: Option<Demand>,
 }
 
 impl HolderText {
@@ -218,17 +294,30 @@ impl HolderText {
 
     /// ```
     /// use heavy::model::HolderText;
-    /// let text = HolderText::format(7, "10:00:00", "app", "go test ./...", 1_700_000_000_000_000_000);
+    /// let text = HolderText::format(7, "10:00:00", "app", "go test ./...", 1_700_000_000_000_000_000, None);
     /// let read = HolderText::parse(text.as_bytes()).unwrap();
     /// assert_eq!((read.pid, read.directory()), (7, Some("app")));
     /// ```
-    pub fn format(pid: Pid, clock: &str, directory: &str, command: &str, start_ns: u64) -> String {
+    pub fn format(
+        pid: Pid,
+        clock: &str,
+        directory: &str,
+        command: &str,
+        start_ns: u64,
+        demand: Option<Demand>,
+    ) -> String {
         let mut end = command.len().min(Self::COMMAND_BYTES);
         while !command.is_char_boundary(end) {
             end -= 1;
         }
         let one_line = |text: &str| text.replace('\n', " ");
-        format!("pid {pid} since {clock} in {}: {}\n{start_ns}\n", one_line(directory), one_line(&command[..end]))
+        // Older versions read the first line and the last one.
+        let demand = demand.map_or(String::new(), |demand| format!("{demand}\n"));
+        format!(
+            "pid {pid} since {clock} in {}: {}\n{demand}{start_ns}\n",
+            one_line(directory),
+            one_line(&command[..end])
+        )
     }
 
     /// `None` for an empty file and for text that names no pid. An older version wrote no start time.
@@ -244,7 +333,8 @@ impl HolderText {
         let start = (text.contains('\n') && !last.is_empty() && last.bytes().all(|b| b.is_ascii_digit()))
             .then(|| last.parse().ok().map(StartId))
             .flatten();
-        Some(Self { pid, start, line: text.lines().next().unwrap_or("").to_owned() })
+        let demand = text.lines().nth(1).and_then(Demand::parse);
+        Some(Self { pid, start, line: text.lines().next().unwrap_or("").to_owned(), demand })
     }
 
     /// The directory the job runs in, when the writer named one.
@@ -450,7 +540,7 @@ mod tests {
     #[test]
     fn holder_text_keeps_one_line_and_cuts_a_long_command_at_a_character() {
         let command = format!("{}é tail", "x".repeat(119));
-        let text = HolderText::format(1, "10:00:00", "a\nb", &command, 42);
+        let text = HolderText::format(1, "10:00:00", "a\nb", &command, 42, None);
         assert_eq!(text, format!("pid 1 since 10:00:00 in a b: {}\n42\n", "x".repeat(119)));
         let read = HolderText::parse(text.as_bytes()).unwrap();
         assert_eq!((read.start, read.program()), (Some(StartId(42)), Some("x".repeat(119).as_str())));
