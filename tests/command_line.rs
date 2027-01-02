@@ -49,6 +49,23 @@ fn an_interrupt_ends_heavy_by_the_signal_that_ended_its_job() {
 }
 
 #[test]
+fn heavy_ends_by_whichever_signal_ended_its_job() {
+    let limiter = Limiter::new(1);
+    let job = limiter.sh("echo running; exec cat").hold();
+    job.signal(libc::SIGUSR1);
+    assert_eq!(job.ended_by(), Some(libc::SIGUSR1));
+    assert_eq!(limiter.sh("kill -TERM $$").start().ended_by(), Some(libc::SIGTERM));
+}
+
+#[test]
+fn a_caller_that_ignores_its_children_still_gets_the_exit_code() {
+    let limiter = Limiter::new(1);
+    // SAFETY: `signal` takes plain numbers.
+    let ignore_children = || unsafe { libc::signal(libc::SIGCHLD, libc::SIG_IGN) != libc::SIG_ERR };
+    limiter.sh("exit 7").after(ignore_children).expect_exit(7);
+}
+
+#[test]
 fn a_waiting_job_does_not_print_the_arguments_of_another() {
     let limiter = Limiter::new(1);
     let mut holder = limiter.sh(&format!("{HOLD}; : secret-argument")).hold();

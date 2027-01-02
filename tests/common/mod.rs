@@ -360,6 +360,13 @@ impl Launch {
         self
     }
 
+    /// Makes one system call in the new process before the command starts. It says whether the call worked.
+    pub fn after(mut self, call: fn() -> bool) -> Self {
+        // SAFETY: the callers pass a plain system call, which a child may make before its exec.
+        unsafe { self.command.pre_exec(move || if call() { Ok(()) } else { Err(io::Error::last_os_error()) }) };
+        self
+    }
+
     pub fn start(mut self) -> Job {
         self.command.stdin(if matches!(self.input, Input::Nothing) { Stdio::null() } else { Stdio::piped() });
         let child = self.command.spawn().unwrap();

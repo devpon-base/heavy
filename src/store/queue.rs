@@ -78,7 +78,9 @@ impl Store {
             let Some(text) = file_name.to_str() else { continue };
             match TicketName::parse(text) {
                 Some(name) => names.push(name),
-                None if text.starts_with('.') => remove_abandoned_draft(&entry.path()),
+                None if text.strip_prefix('.').and_then(TicketName::parse).is_some() => {
+                    remove_abandoned_draft(&entry.path());
+                }
                 None => {}
             }
         }

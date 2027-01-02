@@ -155,12 +155,15 @@ enum Holder {
 /// Who holds a resource. A holder writes its name just after it takes the lock, so an unnamed one gets a moment.
 fn holder_of(store: &Store, name: &ResourceName, looks: u32) -> Holder {
     let path = store.resource_path(name);
-    for _ in 0..looks {
+    for look in 0..looks {
+        if look > 0 {
+            std::thread::sleep(NAMING_PAUSE);
+        }
         match store.lock_state(&path) {
             LockState::Held(Some(text)) if sys::is_alive(text.pid) => {
                 return Holder::Named(HeldBy { pid: text.pid, start: text.start });
             }
-            LockState::Held(_) => std::thread::sleep(NAMING_PAUSE),
+            LockState::Held(_) => {}
             LockState::Free | LockState::Denied => return Holder::None,
         }
     }

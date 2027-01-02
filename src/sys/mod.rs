@@ -160,6 +160,12 @@ pub fn open_standard_streams() {
     }
 }
 
+/// A caller can leave `SIGCHLD` ignored, and the kernel then throws the exit code of the job away.
+pub fn hear_of_ended_children() {
+    // SAFETY: `signal` takes plain numbers.
+    unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) };
+}
+
 /// Whether stdin is a pipe, socket or file, which a second start of the job would find already read.
 pub fn stdin_reads_once() -> bool {
     // SAFETY: `fstat` fills the zeroed buffer it is given.
@@ -280,7 +286,7 @@ pub fn has_ended(pid: Pid) -> bool {
 /// Ends this process by the signal that ended its job, so a loop in a shell stops as it does without `heavy`.
 /// It returns only for a signal that would leave a core file or that does not end a process.
 pub fn end_by(signal: i32) {
-    if [libc::SIGINT, libc::SIGTERM, libc::SIGHUP].contains(&signal) {
+    if [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGUSR1, libc::SIGUSR2].contains(&signal) {
         // SAFETY: `raise` takes a plain number.
         unsafe { libc::raise(signal) };
     }

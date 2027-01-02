@@ -83,6 +83,27 @@ fn a_short_job_over_its_limit_does_not_start_again_beside_a_worker_its_cleanup_s
     }
 }
 
+/// `systemd --user` adopts orphans in place of process 1.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_worker_that_a_supervisor_adopts_counts_as_left_over_too() {
+    let limiter = Limiter::new(2).short_limit("1");
+    let script = r#"
+        [ -e "$ROOT/again" ] && exit 0
+        touch "$ROOT/again"
+        trap 'sleep 120 & exit 0' TERM
+        sleep 120 & wait"#;
+    // SAFETY: `prctl` takes plain numbers.
+    let adopt_orphans = || unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1) == 0 };
+    let in_a_group_of_its_own = r#"setsid heavy --short sh -c "$1" & wait $!"#;
+    let supervisor = limiter.command(&["sh", "-c", in_a_group_of_its_own, "sh", script]).after(adopt_orphans);
+    let mut job = supervisor.with_piped_stdout().start();
+    match job.exit_code() {
+        0 => job.wait_until_none_is_left(),
+        code => assert_eq!(code, 124, "{}", job.stderr()),
+    }
+}
+
 #[test]
 fn a_short_job_that_was_told_to_stop_does_not_start_again() {
     let limiter = Limiter::new(2);

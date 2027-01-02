@@ -146,7 +146,7 @@ const DEFAULT_RESTARTABLE: [(&str, &str); 6] = [
     (r"(go tool )?golangci-lint run\b", r"\s--fix\b"),
     (r"cargo (check|clippy|nextest run|test)\b", r"\s--fix\b"),
     (r"(npx |bunx |pnpm (-C \S+ )?exec )?(tsc|vitest run|biome (ci|check|lint))\b", r"\s(--write|--fix|-u|--update)\b"),
-    (r"(python3? -m )?(pytest|ruff check|mypy)\b", r"\s--fix\b"),
+    (r"(python3? -m )?(pytest|ruff check|mypy)\b", r"\s--(fix|add-noqa)\b"),
     (r"swift (build|test)\b", ""),
 ];
 
@@ -210,6 +210,11 @@ pub fn load(file: Option<&str>, env: impl Fn(&str) -> Option<String>, cores: u32
     let mut from_env = |name: &'static str, key: &'static str, at_least: f64| -> Option<f64> {
         let text = env(name).filter(|text| !text.is_empty())?;
         match text.trim().parse::<f64>() {
+            Ok(number) if key == "slots" && (number.fract() != 0.0 || number > f64::from(MAX_SLOTS)) => {
+                problems
+                    .push(format!("{name}={text:?} is not a whole number from 1 to {MAX_SLOTS}, so it is not used"));
+                None
+            }
             Ok(number) if number.is_finite() && number >= at_least => {
                 sources.insert(key, Source::Env(name));
                 Some(number)
@@ -220,7 +225,7 @@ pub fn load(file: Option<&str>, env: impl Fn(&str) -> Option<String>, cores: u32
             }
         }
     };
-    let env_slots = from_env("HEAVY_SLOTS", "slots", 1.0).map(|number| number.min(f64::from(MAX_SLOTS)) as u16);
+    let env_slots = from_env("HEAVY_SLOTS", "slots", 1.0).map(|number| number as u16);
     let env_short_seconds = from_env("HEAVY_SHORT_SECONDS", "short_seconds", 0.001);
     let env_max_load = from_env("HEAVY_MAX_LOAD", "extra.1.load", 0.0);
     let env_min_free = from_env("HEAVY_MIN_FREE", "extra.1.min_free_percent", 0.0);
@@ -364,8 +369,12 @@ fn parse_file(text: &str) -> (FileValues, Vec<String>) {
             };
             let mut reader = Reader { table: &mut entry, path: &path, problems: &mut problems };
             let problems_before = reader.problems.len();
+            let names_match = reader.table.contains_key("match");
             let matches = reader.strings("match").unwrap_or_default();
             reader.finish();
+            if !names_match {
+                problems.push(format!("{path}match is missing"));
+            }
             if matches.iter().any(String::is_empty) {
                 problems.push(format!("{path}match holds an empty string, which would match every command"));
             }
@@ -744,6 +753,11 @@ mod tests {
         assert!(!load(Some("auto_short = \"false\"\n"), no_env, 4).config.auto_short);
         let unity = ResourceName::parse("unity").unwrap();
         assert_eq!(load(Some("[resource.unity]\nmatch = 2\n"), no_env, 4).config.resources[&unity], ["-batchmode"]);
+        assert_eq!(load(Some("[resource.unity]\n"), no_env, 4).config.resources[&unity], ["-batchmode"]);
+        for slots in ["2.9", "65", "400"] {
+            let env = |name: &str| (name == "HEAVY_SLOTS").then(|| slots.to_owned());
+            assert_eq!(load(Some("slots = 2\n"), env, 4).config.policy.layout.slots, 2, "HEAVY_SLOTS={slots}");
+        }
         let wrong_rank = "[[extra]]\nload_per_core = 2\nmin_free_percent = 30\nmin_idle_share = 'half'\n";
         assert_eq!(load(Some(wrong_rank), no_env, 4).config.policy.layout.extra, 0);
         let wrong_unless = "[[restartable]]\nrun = 'make lint'\nunless = '('\n";

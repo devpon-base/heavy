@@ -218,7 +218,7 @@ fn checkout_of(path: &[u8], files: &dyn Files) -> Option<Checkout> {
             let text = text.trim_ascii();
             let git_dir = text.strip_prefix(b"gitdir: ").unwrap_or(text);
             let shared =
-                git_dir.windows(11).position(|window| window == b"/worktrees/").map_or(git_dir, |at| &git_dir[..at]);
+                git_dir.windows(11).rposition(|window| window == b"/worktrees/").map_or(git_dir, |at| &git_dir[..at]);
             return Some(Checkout { root: root.to_vec(), repository: normal(&join(root, shared)) });
         }
         if parent(root) == root {
@@ -442,6 +442,8 @@ mod tests {
             files: vec![
                 ("/r/two/.git", b"gitdir: /r/one/.git/worktrees/two\n"),
                 ("/r/rel/.git", b"gitdir: ../one/.git/worktrees/rel\n"),
+                ("/worktrees/app/two/.git", b"gitdir: /home/worktrees/app/.git/worktrees/two\n"),
+                ("/worktrees/web/two/.git", b"gitdir: /home/worktrees/web/.git/worktrees/two\n"),
             ],
         }
     }
@@ -456,6 +458,7 @@ mod tests {
         assert_eq!(key("/r", "go -C /r/one/svc test"), key("/r", "go -C /r/two/svc test"));
         assert_ne!(key("/r/one", "go vet ./..."), key("/r/other", "go vet ./..."));
         assert_ne!(key("/r/one", "go vet ./..."), key("/r/one", "go vet ./a"));
+        assert_ne!(key("/worktrees/app/two", "go vet"), key("/worktrees/web/two", "go vet"));
     }
 
     #[test]
@@ -498,6 +501,7 @@ mod tests {
             "go test --fuzz=FuzzParse ./a",
             "cargo clippy --fix",
             "biome check --write",
+            "ruff check --add-noqa .",
             "vitest",
             "sh -c go test",
             "make test",

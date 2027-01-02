@@ -54,6 +54,27 @@ fn the_report_gives_the_wait_of_each_lane() {
 }
 
 #[test]
+fn a_report_on_a_log_it_cannot_read_says_so() {
+    let limiter = Limiter::new(2);
+    std::fs::create_dir(limiter.directory().join("log.jsonl")).unwrap();
+    let report = limiter.heavy(&["--report"]).expect_exit(1);
+    assert!(report.stderr().contains("log.jsonl"), "{}", report.stderr());
+}
+
+#[test]
+fn a_look_at_the_queue_deletes_only_what_a_dead_job_left() {
+    let limiter = Limiter::new(1);
+    let queue = limiter.directory().join("queue");
+    std::fs::create_dir_all(&queue).unwrap();
+    let (foreign, draft) = (queue.join(".DS_Store"), queue.join(".00000000000000000001-00000000-999999999"));
+    for path in [&foreign, &draft] {
+        std::fs::File::create(path).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
+    }
+    limiter.status();
+    assert!(foreign.exists() && !draft.exists());
+}
+
+#[test]
 fn the_status_has_a_line_for_each_slot() {
     let status = Limiter::new(3).status();
     assert_eq!(status, "slot 0: free\nslot 1: free\nslot 2: free\nslot 3: free\n");

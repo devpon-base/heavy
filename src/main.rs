@@ -18,6 +18,7 @@ const WRONG_USAGE: i32 = 2;
 
 fn main() {
     sys::open_standard_streams();
+    sys::hear_of_ended_children();
     std::process::exit(heavy_main(env::args_os().skip(1).collect()));
 }
 
@@ -69,7 +70,13 @@ fn heavy_main(args: Vec<OsString>) -> i32 {
             0
         }
         Command::Report { days } => {
-            let log = std::fs::read(store.log_path()).unwrap_or_default();
+            let log = match std::fs::read(store.log_path()) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    say(&format!("cannot read {}: {error}", store.log_path().display()));
+                    return 1;
+                }
+                log => log.unwrap_or_default(),
+            };
             show(&journal::report(&log, epoch_seconds() - f64::from(days) * 86400.0));
             0
         }

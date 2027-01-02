@@ -81,14 +81,10 @@ pub fn run(context: &Context, request: &Request) -> i32 {
         };
         match job.run_once() {
             Outcome::Done(code) => return code,
-            Outcome::Again => {
-                lane = Lane::Normal;
-                nesting = place::locate(context.store, &context.inherited, &request.needs, configured());
-            }
-            Outcome::Uncovered => {
-                nesting = place::locate(context.store, &context.inherited, &request.needs, configured());
-            }
+            Outcome::Again => lane = Lane::Normal,
+            Outcome::Uncovered => {}
         }
+        nesting = place::locate(context.store, &context.inherited, &request.needs, configured());
     }
 }
 
@@ -109,7 +105,7 @@ fn name_shared_slot(command: &mut Command, context: &Context, place: Place) {
     }
 }
 
-/// Tells a job which resources it and the jobs around it hold. None means that nobody looked, so the env stays.
+/// Tells a job which resources it and the jobs around it hold. With none, the env stays as it is.
 fn name_resources(command: &mut Command, held: &BTreeMap<ResourceName, HeldBy>) {
     if !held.is_empty() {
         command.env(RESOURCES_ENV, place::resources_env(held));
@@ -236,10 +232,7 @@ impl Job<'_> {
         let (exit, cut, stopped_whole_tree) = match in_time {
             None => (ended(exits.recv().ok()), false, true),
             Some(Ok(exit)) => (ended(Some(exit)), false, true),
-            Some(Err(_)) => {
-                let (exit, cut, stopped_whole_tree) = stop_tree(child, &exits);
-                (exit, cut, stopped_whole_tree)
-            }
+            Some(Err(_)) => stop_tree(child, &exits),
         };
         let ran = started.elapsed();
         let slot = match (&held.grant, self.nesting.place) {
@@ -293,8 +286,8 @@ impl Job<'_> {
             say(&format!("{limit_text}: starting it again as a normal one"));
         }
         let stopped_by = sys::stop_forwarding();
-        if let Some(signal) = stopped_by.filter(|signal| exit.by_signal && exit.code == 128 + signal) {
-            sys::end_by(signal);
+        if exit.by_signal && !(cut && stopped_by.is_none()) {
+            sys::end_by(exit.code - 128);
         }
         match (stopped_by, cut) {
             (Some(signal), true) => Outcome::Done(128 + signal),
@@ -382,7 +375,8 @@ impl Tree {
         self.add_descendants(&processes);
         self.known.retain(|pid| processes.contains_key(pid));
         self.may_have_lost_one |= processes.iter().any(|(pid, process)| {
-            process.parent == 1
+            let is_adopted = processes.get(&process.parent).is_none_or(|parent| parent.group != sys::own_group());
+            (process.parent == 1 || is_adopted)
                 && process.group == sys::own_group()
                 && !self.before.contains(pid)
                 && !self.known.contains(pid)

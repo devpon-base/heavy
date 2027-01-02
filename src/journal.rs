@@ -8,14 +8,13 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value, json};
 
 use crate::model::{HolderText, ResourceName, SlotIndex};
-use crate::policy::usage::Span;
+use crate::policy::usage::{Span, WINDOW_SECONDS};
 use crate::sys;
 
-/// Over an hour of log at about 1,500 jobs an hour.
+/// What usage reads first: over an hour of log at about 1,500 jobs an hour. A busier hour takes more.
 const USAGE_LOG_BYTES: u64 = 1 << 19;
-/// How far back the last run of a command is looked for: about ten days of a busy machine.
+/// How far back any look goes: about ten days of a busy machine.
 const HISTORY_LOG_BYTES: u64 = 16 << 20;
-/// Long names are cut, so a row stays well inside what `USAGE_LOG_BYTES` assumes.
 const NAME_BYTES: usize = 32;
 pub const VERSION: u64 = 1;
 
@@ -138,7 +137,26 @@ fn tail(path: &Path, bytes: u64) -> io::Result<Vec<u8>> {
     Ok(text)
 }
 
-/// The spans of finished normal jobs in the tail of the log, read again only when the log has grown.
+/// The tail of the log that holds every job that ended at `since` or later.
+fn tail_since(path: &Path, since: f64) -> io::Result<Vec<u8>> {
+    let mut bytes = USAGE_LOG_BYTES;
+    loop {
+        let text = tail(path, bytes)?;
+        let is_all = (text.len() as u64) < bytes;
+        // The first line can be half a line.
+        let oldest = text.split(|byte| *byte == b'\n').skip(1).find_map(ended_at);
+        if is_all || bytes >= HISTORY_LOG_BYTES || oldest.is_some_and(|at| at < since) {
+            return Ok(text);
+        }
+        bytes *= 4;
+    }
+}
+
+fn ended_at(line: &[u8]) -> Option<f64> {
+    serde_json::from_slice::<Value>(line).ok()?.get("at")?.as_f64()
+}
+
+/// The spans of finished normal jobs in the last hour of the log, read again only when the log has grown.
 pub struct UsageLog {
     path: PathBuf,
     read_at: Option<(u64, u64)>,
@@ -151,10 +169,10 @@ impl UsageLog {
     }
 
     /// A log that is missing or denied gives no spans: the waiter then goes by what it can see.
-    pub fn spans(&mut self) -> &[Span] {
+    pub fn spans(&mut self, now: f64) -> &[Span] {
         let identity = std::fs::metadata(&self.path).ok().map(|log| (log.ino(), log.len()));
         if identity.is_none() || identity != self.read_at {
-            let text = tail(&self.path, USAGE_LOG_BYTES).unwrap_or_default();
+            let text = tail_since(&self.path, now - WINDOW_SECONDS).unwrap_or_default();
             // The first line can be half a line, which then does not parse.
             self.spans = text.split(|byte| *byte == b'\n').filter_map(Span::from_log_line).collect();
             self.read_at = identity;

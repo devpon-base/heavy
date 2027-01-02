@@ -199,7 +199,7 @@ impl<'a> Observer<'a> {
                 }
                 _ => None,
             });
-            seconds_per_directory(self.log.spans().iter().copied().chain(running).collect(), now_epoch)
+            seconds_per_directory(self.log.spans(now_epoch).iter().copied().chain(running).collect(), now_epoch)
         });
     }
 

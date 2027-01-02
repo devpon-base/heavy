@@ -183,6 +183,18 @@ fn a_running_job_counts_against_its_directory() {
 }
 
 #[test]
+fn a_busy_hour_does_not_hide_a_long_job_from_the_count() {
+    let limiter = Limiter::new(2);
+    limiter.log_job("normal", "big", 1800.0, 1800.0);
+    limiter.log_job("normal", "small", 60.0, 1700.0);
+    let filler = "x".repeat(200);
+    for _ in 0..3000 {
+        limiter.log_job("short", &filler, 1.0, 600.0);
+    }
+    assert_eq!(order_of(&limiter, &["big", "small"]), ["small", "big"]);
+}
+
+#[test]
 fn the_time_of_a_nested_job_counts_once() {
     let limiter = Limiter::new(2);
     limiter.log_job("normal", "nests", 500.0, 0.0);

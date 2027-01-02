@@ -214,7 +214,7 @@ fn a_job_that_waited_for_a_resource_past_the_end_of_the_job_around_it_shares_no_
     limiter.wait_for_trace(&["start", "step", "end", "inner"]);
 }
 
-/// A holder of an older version writes no name, so it could be the job around this one.
+/// The next holder of `db` gets it while the nested job still waits for `gpu`.
 #[test]
 fn a_job_that_waited_past_the_end_of_the_job_around_it_waits_for_that_ones_resource_too() {
     let limiter = Limiter::new(3);
@@ -248,6 +248,7 @@ fn a_file_on_the_path_that_cannot_run_does_not_hide_the_script_that_does() {
     assert_eq!(limiter.trace(), ["build"]);
 }
 
+/// A holder of an older version writes no name, so it could be the job around this one.
 #[test]
 fn a_nested_job_is_refused_a_resource_whose_holder_has_no_name() {
     let limiter = Limiter::new(4);
