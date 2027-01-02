@@ -76,7 +76,7 @@ impl Rates {
 }
 
 /// Readings for the room rule. The older of two kept ones is what the next is compared to, so the time between them
-/// stays from half a second to a second once a waiter is that old.
+/// stays from half a second to a second once a waiter is that old, and a little over that while memory is tight.
 #[derive(Default)]
 struct Meter {
     older: Option<(Instant, sys::Pressure)>,
@@ -85,8 +85,8 @@ struct Meter {
 }
 
 impl Meter {
-    fn read(&mut self) -> Option<(sys::Pressure, Option<room::Rates>)> {
-        let (now, pressure) = (Instant::now(), sys::pressure()?);
+    /// Keeps the reading when it is time for a new one, and compares it to an older one.
+    fn add(&mut self, now: Instant, pressure: &sys::Pressure) -> Option<room::Rates> {
         let since = |at: Instant| now.duration_since(at);
         let is_too_old = |kept: &Option<(Instant, sys::Pressure)>| {
             kept.as_ref().is_some_and(|(at, _)| since(*at) > LONGEST_RATE_TIME)
@@ -96,15 +96,15 @@ impl Meter {
         }
         let least = if pressure.is_tight { SURE_RATE_TIME } else { FIRST_RATE_TIME };
         let kept = [&self.older, &self.newer].into_iter().flatten().find(|(at, _)| since(*at) >= least);
-        let rates = kept.and_then(|(at, before)| rates_between(before, &pressure, since(*at).as_secs_f64()));
+        let rates = kept.and_then(|(at, before)| rates_between(before, pressure, since(*at).as_secs_f64()));
         if pressure.is_critical || rates.is_some_and(|rates| rates.show_short_memory()) {
             self.short_at = Some(now);
         }
-        if self.newer.as_ref().is_none_or(|(at, _)| since(*at) >= HALF_RATE_TIME) {
+        if self.newer.as_ref().is_none_or(|(at, _)| since(*at) >= HALF_RATE_TIME.max(least)) {
             let now = Some((now, pressure.clone()));
             self.older = std::mem::replace(&mut self.newer, now);
         }
-        Some((pressure, rates))
+        rates
     }
 }
 
@@ -167,9 +167,9 @@ impl<'a> Observer<'a> {
     pub fn view(&mut self, me: &Waiter) -> View {
         let mut view = self.machine_view();
         let extra_is_free = self.store.layout.extra().any(|slot| view.slots[usize::from(slot.0)] == SlotState::Free);
-        // Every process is looked at for this, so the many waiters far back leave it until they come nearer.
-        if self.policy.by_room && me.slot != SlotNeed::Shared && me.is_near && extra_is_free {
-            view.room = self.room(me, &view.slots);
+        // The many waiters far back leave it until they come nearer.
+        if self.policy.by_room && me.slot != SlotNeed::Shared && me.measures_room && extra_is_free {
+            view.room = self.room(me, &view);
             let rates = view.room.as_ref().and_then(|room| room.rates);
             view.machine.idle_share = rates.map(|rates| (rates.idle_cores / f64::from(sys::cores())).clamp(0.0, 1.0));
             view.machine.swap_in_bytes = rates.map(|rates| rates.swap_in_bytes);
@@ -202,33 +202,42 @@ impl<'a> Observer<'a> {
         self.footprints = None;
     }
 
-    fn room(&mut self, me: &Waiter, slots: &[SlotState]) -> Option<Room> {
-        let (pressure, rates) = self.meter.read()?;
+    fn room(&mut self, me: &Waiter, view: &View) -> Option<Room> {
+        let slots = &view.slots;
+        let pressure = sys::pressure()?;
+        let rates = self.meter.add(Instant::now(), &pressure);
         let holder = |slot: &SlotState| match slot {
             SlotState::Busy { job: Some(job), .. } => Some(job.pid),
             _ => None,
         };
-        // Without rates no extra slot opens, so the walk would be for nothing.
-        if rates.is_some() && self.footprints.as_ref().is_none_or(|(at, _)| at.elapsed() >= FOOTPRINTS_LAST) {
-            let holders: Vec<Pid> = slots.iter().filter_map(holder).collect();
-            self.footprints = Some((Instant::now(), sys::tree_memory(&holders)));
-        }
         let named = slots.iter().filter_map(|slot| match slot {
             SlotState::Busy { demand, .. } => *demand,
             _ => None,
         });
         let without = named.chain([me.demand]).filter(|demand| demand.forecast.is_none());
         let learned = self.forecasts.of(without.filter_map(|demand| demand.group));
-        let footprint = |slot| Some(*self.footprints.as_ref()?.1.get(&holder(slot)?)?);
-        Some(Room {
+        let mut room = Room {
             mine: me.demand,
             learned,
             memory_bytes: pressure.memory_bytes,
             headroom_bytes: pressure.headroom_bytes,
+            cores: pressure.cores,
+            shares_cores: gate::shares_cores(view, self.policy, pressure.cores),
             rates,
             calm_seconds: self.meter.short_at.map(|at| at.elapsed().as_secs_f64()),
-            footprints: slots.iter().map(|slot| footprint(slot).unwrap_or_default()).collect(),
-        })
+            footprints: vec![sys::Memory::default(); slots.len()],
+        };
+        // Every process is looked at next, which is for nothing when the job would not even fit alone.
+        if !room::fits_alone(&room) {
+            return Some(room);
+        }
+        if self.footprints.as_ref().is_none_or(|(at, _)| at.elapsed() >= FOOTPRINTS_LAST) {
+            let holders: Vec<Pid> = slots.iter().filter_map(holder).collect();
+            self.footprints = Some((Instant::now(), sys::tree_memory(&holders)));
+        }
+        let footprint = |slot| Some(*self.footprints.as_ref()?.1.get(&holder(slot)?)?);
+        room.footprints = slots.iter().map(|slot| footprint(slot).unwrap_or_default()).collect();
+        Some(room)
     }
 
     /// One look at everything, as `--status` shows it.
@@ -320,5 +329,39 @@ impl<'a> Observer<'a> {
                 (name.clone(), ResourceView { held: lock != LockState::Free, denied: lock == LockState::Denied, queue })
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn looks_with_rates(pause: Duration, is_tight: bool) -> usize {
+        let (start, mut meter) = (Instant::now(), Meter::default());
+        let look = |number: u32| {
+            let age = pause * number;
+            let pressure = sys::Pressure {
+                memory_bytes: 1 << 33,
+                headroom_bytes: 1 << 32,
+                cores: 4.0,
+                idle_core_seconds: age.as_secs_f64(),
+                quotas: Vec::new(),
+                swap_in_bytes: 0,
+                stalled_seconds: 0.0,
+                is_tight,
+                is_critical: false,
+            };
+            let rates = meter.add(start + age, &pressure)?;
+            assert!((rates.idle_cores - 1.0).abs() < 0.01, "{rates:?}");
+            Some(rates)
+        };
+        (0..).take_while(|number| pause * *number < Duration::from_secs(10)).filter_map(look).count()
+    }
+
+    #[test]
+    fn a_waiter_has_rates_at_every_look_but_the_first_ones() {
+        assert_eq!(looks_with_rates(Duration::from_millis(50), false), 198);
+        assert_eq!(looks_with_rates(Duration::from_millis(50), true), 178, "the first 1.1 s give none");
+        assert_eq!(looks_with_rates(Duration::from_millis(950), true), 9);
     }
 }

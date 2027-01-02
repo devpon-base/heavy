@@ -14,6 +14,14 @@ pub fn next_rank(view: &View, policy: &Policy) -> usize {
     1 + policy.layout.extra().filter(may_be_busy).count()
 }
 
+/// The load per core under which the first extra job may share busy cores. Other programs can keep every core busy for
+/// hours, and short jobs still get past long ones that way.
+const MOST_SHARED_LOAD: f64 = 2.0;
+
+pub fn shares_cores(view: &View, policy: &Policy, cores: f64) -> bool {
+    next_rank(view, policy) == 1 && view.machine.load1.is_some_and(|load| load < MOST_SHARED_LOAD * cores)
+}
+
 /// Whether one more extra job may start now.
 ///
 /// By default that goes by what the jobs need and the machine has left. With limits of the user's own, the first
@@ -209,6 +217,8 @@ mod tests {
         let room = room::Room {
             mine: Default::default(),
             learned: Default::default(),
+            cores: 8.0,
+            shares_cores: false,
             memory_bytes: 1 << 33,
             headroom_bytes: 1 << 33,
             rates: Some(room::Rates { over_seconds: 1.0, idle_cores: 8.0, swap_in_bytes: 0.0, stalled_share: 0.0 }),
@@ -219,6 +229,18 @@ mod tests {
         assert!(has_room(&view, &policy));
         policy.layout.extra = 1;
         assert!(!has_room(&view, &policy), "the one extra slot is taken");
+    }
+
+    #[test]
+    fn the_first_extra_job_may_share_busy_cores_up_to_a_load() {
+        let mut view = view(&[SlotState::Free]);
+        view.machine.load1 = Some(15.9);
+        assert!(shares_cores(&view, &policy(), 8.0));
+        view.machine.load1 = Some(16.0);
+        assert!(!shares_cores(&view, &policy(), 8.0));
+        let mut beside = self::view(&[started(900.0)]);
+        beside.machine.load1 = Some(1.0);
+        assert!(!shares_cores(&beside, &policy(), 8.0));
     }
 
     #[test]

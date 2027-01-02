@@ -123,12 +123,13 @@ fn allowed_cores(list: &str, stat: &str) -> Option<(f64, u64)> {
     for range in list.trim().split(',') {
         let (first, last) = range.split_once('-').unwrap_or((range, range));
         for core in first.parse::<u32>().ok()?..=last.parse().ok()? {
-            let ticks = stat.lines().find_map(|line| line.strip_prefix(&format!("cpu{core} ")))?;
+            // A core that is not online has no line.
+            let Some(ticks) = stat.lines().find_map(|line| line.strip_prefix(&format!("cpu{core} "))) else { continue };
             idle += ticks.split(' ').nth(3)?.parse::<u64>().ok()?;
             cores += 1.0;
         }
     }
-    Some((cores, idle))
+    (cores > 0.0).then_some((cores, idle))
 }
 
 pub fn pressure() -> Option<Pressure> {
@@ -192,6 +193,7 @@ mod tests {
         let stat = "cpu  4 0 4 60 0\ncpu0 1 0 1 10 0\ncpu1 1 0 1 20 0\ncpu2 2 0 2 30 0\n";
         assert_eq!(allowed_cores("\t0-1\n", stat), Some((2.0, 30)));
         assert_eq!(allowed_cores("0,2", stat), Some((2.0, 40)));
+        assert_eq!(allowed_cores("0-1,3-7", stat), Some((2.0, 30)), "some are not online");
         assert_eq!(allowed_cores("3", stat), None);
     }
 }

@@ -37,10 +37,11 @@ pub fn status(store: &Store, config: &Config) -> String {
                 gate::open_slots(&view, lane, &config.policy).iter().map(ToString::to_string).collect();
             let _ = writeln!(
                 out,
-                "{}: {} waiting, next {next}, may use slots {}",
+                "{}: {} waiting, next {next}, may use slots {}{}",
                 lane.name(),
                 tickets.len(),
-                open.join(" ")
+                open.join(" "),
+                if config.policy.by_room { ", and an extra one when it fits" } else { "" }
             );
         }
     }

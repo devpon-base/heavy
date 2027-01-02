@@ -11,7 +11,7 @@ pub mod room;
 pub mod turn;
 pub mod usage;
 
-pub use decide::{decide, pause_behind};
+pub use decide::{LONGEST_PAUSE, decide, pause_behind};
 
 /// One look at the directory and the machine. It is stale the moment it is built.
 #[derive(Clone, Debug)]
@@ -122,8 +122,8 @@ pub struct Waiter {
     pub lane_ticket: Option<TicketName>,
     pub seen: BTreeMap<SlotIndex, Seen>,
     pub demand: Demand,
-    /// Whether it was near the front of its lane at the last look, or has not looked yet.
-    pub is_near: bool,
+    /// Whether it asks for the room of an extra slot: all but the waiters far back in their lane do.
+    pub measures_room: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]

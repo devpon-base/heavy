@@ -252,7 +252,7 @@ impl Job<'_> {
             let _ = sender.send(sys::wait_for_exit(child));
         }
         // A job can end just after the limit passed, and then it must not start again.
-        let (in_time, peak_tree_bytes) = measure_until(&exits, child, started, limit);
+        let (in_time, memory) = measure_until(&exits, child, started, limit);
         let (exit, cut, stopped_whole_tree) = match in_time.or_else(|| exits.try_recv().ok()) {
             Some(exit) => (ended(Some(exit)), false, true),
             None => stop_tree(child, &exits),
@@ -286,7 +286,8 @@ impl Job<'_> {
             resources: names(self.wait_for),
             cpu_seconds: exit.cpu_seconds,
             peak_rss_mb: exit.peak_rss_mb,
-            peak_tree_mb: exit.peak_rss_mb.max(peak_tree_bytes as f64 / 1_048_576.0),
+            peak_tree_mb: exit.peak_rss_mb.max(memory.peak_bytes as f64 / 1_048_576.0),
+            grew_for: memory.grew_for.as_secs_f64(),
             held_seconds,
             turn: turn.name(),
             rank,
@@ -344,6 +345,25 @@ impl Job<'_> {
     }
 }
 
+/// A reading of at least this share of the peak counts as nearly the peak.
+const NEAR_PEAK: f64 = 0.8;
+
+#[derive(Default)]
+struct MemoryUse {
+    peak_bytes: u64,
+    /// The age of the job at the last reading that was nearly its peak.
+    grew_for: Duration,
+}
+
+impl MemoryUse {
+    fn add(&mut self, bytes: u64, age: Duration) {
+        self.peak_bytes = self.peak_bytes.max(bytes);
+        if bytes as f64 >= self.peak_bytes as f64 * NEAR_PEAK {
+            self.grew_for = age;
+        }
+    }
+}
+
 /// Waits for the job to end, or for its limit to pass, and reads the memory of the whole job now and then. The kernel
 /// keeps the peak of each process only, and a build is many.
 fn measure_until(
@@ -351,18 +371,18 @@ fn measure_until(
     child: Pid,
     started: Instant,
     limit: Option<Duration>,
-) -> (Option<std::io::Result<Exit>>, u64) {
-    let mut peak = 0;
+) -> (Option<std::io::Result<Exit>>, MemoryUse) {
+    let mut memory = MemoryUse::default();
     let mut looks = MEASURE_AFTER.into_iter();
     let mut next = looks.next().unwrap_or_default();
     loop {
         let until = limit.map_or(next, |limit| limit.min(next));
         match exits.recv_timeout(until.saturating_sub(started.elapsed())) {
-            Ok(exit) => return (Some(exit), peak),
-            Err(_) if limit.is_some_and(|limit| started.elapsed() >= limit) => return (None, peak),
+            Ok(exit) => return (Some(exit), memory),
+            Err(_) if limit.is_some_and(|limit| started.elapsed() >= limit) => return (None, memory),
             Err(_) => {}
         }
-        peak = peak.max(sys::tree_memory(&[child]).values().map(|memory| memory.all_bytes).sum());
+        memory.add(sys::tree_memory(&[child]).values().map(|tree| tree.all_bytes).sum(), started.elapsed());
         next = looks.next().unwrap_or(started.elapsed() + MEASURE_AFTER[2]);
     }
 }
@@ -475,4 +495,18 @@ fn stop_tree(child: Pid, exits: &Receiver<std::io::Result<Exit>>) -> (Exit, bool
     stopped_all &= tree.known.is_empty() && !tree.may_have_lost_one;
     // What no signal could stop yet still needs its slot.
     (ended(exit.or_else(|| exits.recv().ok())), true, stopped_all)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_job_grows_until_it_last_used_nearly_its_peak() {
+        let mut memory = MemoryUse::default();
+        for (age, bytes) in [(1, 50), (2, 1000), (3, 820), (4, 300), (5, 300)] {
+            memory.add(bytes, Duration::from_secs(age));
+        }
+        assert_eq!((memory.peak_bytes, memory.grew_for.as_secs()), (1000, 3));
+    }
 }

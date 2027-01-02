@@ -51,6 +51,8 @@ pub struct Row<'a> {
     pub peak_rss_mb: f64,
     /// The most memory all processes of the job were seen to use together.
     pub peak_tree_mb: f64,
+    /// The age in seconds at which the job last used nearly that much.
+    pub grew_for: f64,
     pub held_seconds: f64,
     pub turn: &'a str,
     /// For a job in an extra slot: how many extra jobs ran when it started, itself included.
@@ -98,6 +100,7 @@ impl Row<'_> {
         put("rss", json!(self.peak_rss_mb.round() as i64));
         put("group", json!(self.group));
         put("peak", json!(self.peak_tree_mb.round() as i64));
+        put("grew", json!(tenths(self.grew_for)));
         put("turn", json!(self.turn));
         put("v", json!(VERSION));
         if !self.resources.is_empty() {
@@ -247,16 +250,19 @@ pub fn forecast(path: &Path, group: GroupKey, most_bytes: u64) -> Option<Forecas
     let runs = newest_rows(path, "group", &group.to_string(), RUNS_TO_FORECAST_BY, most_bytes, |row| {
         let (peak, ran) = (row["peak"].as_f64()?, row["ran"].as_f64()?);
         let ended_well = row["exit"].as_i64()? == 0 && !row["cut"].as_bool()?;
-        Some((peak, (ran > 0.0).then(|| row["cpu"].as_f64().unwrap_or(0.0) / ran), ended_well))
+        let cores = (ran > 0.0).then(|| row["cpu"].as_f64().unwrap_or(0.0) / ran);
+        Some((peak, cores, ended_well, row["grew"].as_f64().unwrap_or(ran)))
     });
-    if !runs.iter().any(|(_, _, ended_well)| *ended_well) {
+    if !runs.iter().any(|(_, _, ended_well, _)| *ended_well) {
         return None;
     }
-    let peak = runs.iter().map(|(peak, _, _)| *peak).fold(0.0, f64::max);
-    let mut cores: Vec<f64> = runs.iter().filter_map(|(_, cores, _)| *cores).collect();
+    let peak = runs.iter().map(|(peak, ..)| *peak).fold(0.0, f64::max);
+    let mut cores: Vec<f64> = runs.iter().filter_map(|(_, cores, ..)| *cores).collect();
     cores.sort_by(f64::total_cmp);
     let cores = if cores.is_empty() { 1.0 } else { median(&cores) };
+    let grew_for = runs.iter().map(|(.., grew_for)| *grew_for).fold(0.0, f64::max);
     Some(Forecast {
+        grows_seconds: grew_for.ceil() as u32,
         memory_mib: (peak * FORECAST_FACTOR).ceil().max(LEAST_FORECAST_MIB) as u32,
         centicores: (cores * 100.0).ceil().max(LEAST_FORECAST_CENTICORES) as u32,
     })
@@ -283,7 +289,7 @@ fn newest_rows<T>(
         if is_all || found.len() >= count {
             return found;
         }
-        bytes *= 8;
+        bytes = (bytes * 8).min(most_bytes);
     }
 }
 
@@ -514,6 +520,11 @@ mod tests {
         (0..10).for_each(|_| add(group, 40.0, 0.1, 0));
         assert_eq!(forecast_now(), Some((128, 25)), "the large one is too long ago, and no job counts as nothing");
         let new = GroupKey(0xabcf);
+        let row = |grew_for| Row { group: "0000abd0", peak_tree_mb: 9.0, ran: 90.0, grew_for, ..Row::default() };
+        for grew_for in [12.5, 30.0, 4.0] {
+            append(&path, &row(grew_for).encode(0.0)).unwrap();
+        }
+        assert_eq!(forecast(&path, GroupKey(0xabd0), HISTORY_LOG_BYTES).unwrap().grows_seconds, 30);
         let mut log = ForecastLog::new(path.clone());
         assert_eq!(log.of([new].into_iter()).len(), 0);
         add(new, 400.0, 5.0, 0);

@@ -19,8 +19,9 @@ const RESIDENT_WORD: usize = 8;
 const FOOTPRINT_WORD: usize = 9;
 const PRESSURE_WARN: u64 = 2;
 const PRESSURE_CRITICAL: u64 = 4;
-/// Where the counts of purgeable and of file pages sit in `struct vm_statistics64`, in 32-bit words.
+/// Where the counts of purgeable, speculative and file pages sit in `struct vm_statistics64`, in 32-bit words.
 const PURGEABLE_WORD: usize = 22;
+const SPECULATIVE_WORD: usize = 23;
 const FILE_PAGES_WORD: usize = 34;
 const HOST_VM_INFO64: i32 = 4;
 const HOST_VM_INFO64_COUNT: u32 = 38;
@@ -152,7 +153,9 @@ fn available_pages() -> Option<u64> {
     // A sandbox can deny the exact counts. These are up to a second old.
     now().or_else(|| {
         let vm = vm_statistics()?;
-        Some([0, PURGEABLE_WORD, FILE_PAGES_WORD].iter().map(|word| u64::from(vm[*word])).sum())
+        let count = |word: usize| u64::from(vm[word]);
+        // Here the free pages hold the speculative ones too.
+        Some((count(0) + count(PURGEABLE_WORD) + count(FILE_PAGES_WORD)).saturating_sub(count(SPECULATIVE_WORD)))
     })
 }
 

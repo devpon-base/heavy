@@ -45,7 +45,7 @@ Queue:
   job waited for 4 hours. Short jobs run in arrival order.
   Up to 16 more jobs run in extra slots, short jobs first, while the next one fits: its last runs
   say what memory it needs, and that must be left beside what the running jobs will still take,
-  with a core idle and little swapping. No running job is stopped when the room goes away.
+  with cores idle and little swapping. No running job is stopped when the room goes away.
   Limits of your own in config.toml replace this rule.
   A check that is safe to start twice goes to the short lane without --short when its last run
   passed and none of its last five took more than half the limit.

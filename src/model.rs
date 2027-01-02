@@ -64,6 +64,14 @@ pub struct Forecast {
     pub memory_mib: u32,
     /// Hundredths of a core.
     pub centicores: u32,
+    /// The age at which it last used nearly as much memory as it ever does.
+    pub grows_seconds: u32,
+}
+
+impl Forecast {
+    pub fn cores(&self) -> f64 {
+        f64::from(self.centicores) / 100.0
+    }
 }
 
 /// What a job says about its needs in the text of its slot.
@@ -78,16 +86,21 @@ pub struct Demand {
 impl Demand {
     /// ```
     /// use heavy::model::{Demand, Forecast, GroupKey};
-    /// let known = Demand { group: Some(GroupKey(7)), forecast: Some(Forecast { memory_mib: 640, centicores: 150 }) };
-    /// assert_eq!(known.to_string(), "needs 640 150 00000007");
+    /// let forecast = Forecast { memory_mib: 640, centicores: 150, grows_seconds: 90 };
+    /// let known = Demand { group: Some(GroupKey(7)), forecast: Some(forecast) };
+    /// assert_eq!(known.to_string(), "needs 640 150 90 00000007");
     /// assert_eq!(Demand::parse(&known.to_string()), Some(known));
-    /// assert_eq!(Demand::parse("needs - - -"), Some(Demand::default()));
+    /// assert_eq!(Demand::parse("needs - - - -"), Some(Demand::default()));
     /// ```
     pub fn parse(line: &str) -> Option<Self> {
         let mut words = line.strip_prefix("needs ")?.split(' ');
-        let forecast = match (words.next()?, words.next()?) {
-            ("-", "-") => None,
-            (memory, cores) => Some(Forecast { memory_mib: memory.parse().ok()?, centicores: cores.parse().ok()? }),
+        let forecast = match (words.next()?, words.next()?, words.next()?) {
+            ("-", "-", "-") => None,
+            (memory, cores, grows) => Some(Forecast {
+                memory_mib: memory.parse().ok()?,
+                centicores: cores.parse().ok()?,
+                grows_seconds: grows.parse().ok()?,
+            }),
         };
         let group = match words.next()? {
             "-" => None,
@@ -100,8 +113,10 @@ impl Demand {
 impl fmt::Display for Demand {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.forecast {
-            Some(Forecast { memory_mib, centicores }) => write!(f, "needs {memory_mib} {centicores} ")?,
-            None => f.write_str("needs - - ")?,
+            Some(Forecast { memory_mib, centicores, grows_seconds }) => {
+                write!(f, "needs {memory_mib} {centicores} {grows_seconds} ")?;
+            }
+            None => f.write_str("needs - - - ")?,
         }
         match self.group {
             Some(group) => group.fmt(f),

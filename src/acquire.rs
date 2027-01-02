@@ -9,16 +9,14 @@ use crate::config::Policy;
 use crate::message::say;
 use crate::model::{Demand, DirKey, JobId, Lane, QueueId, ResourceName, SlotIndex, SlotNeed, TicketName};
 use crate::policy::{
-    Decision, Machine, QueueView, ResourceView, SlotState, TicketStep, Turn, View, Waiter, decide, gate, pause_behind,
+    Decision, LONGEST_PAUSE, Machine, QueueView, ResourceView, SlotState, TicketStep, Turn, View, Waiter, decide, gate,
+    pause_behind,
 };
 use crate::store::{LockState, Observer, Store, Ticket, clear_holder, write_extra_start};
 use crate::sys;
 
 /// A nested job that waited this long while no slot changed hands may be waiting for a job that waits for it.
 const STALLED_LOAN: Duration = Duration::from_secs(600);
-
-/// The pause of a waiter with three others ahead of it.
-const NEAR: Duration = Duration::from_millis(200);
 
 /// How long an error may last that is not a sandbox's answer, such as a full file table.
 const PASSING_TROUBLE: Duration = Duration::from_secs(30);
@@ -88,7 +86,7 @@ pub fn acquire(store: &Store, policy: &Policy, want: &Want) -> io::Result<Acquir
         lane_ticket: None,
         seen: Default::default(),
         demand: want.demand,
-        is_near: true,
+        measures_room: true,
     };
     // One arrival time in every line, so all lines order two waiters the same way. Kept until the job may run.
     let mut resource_tickets = Vec::new();
@@ -215,7 +213,7 @@ pub fn acquire(store: &Store, policy: &Policy, want: &Want) -> io::Result<Acquir
                 "waited 10 minutes for the slot of the job around this one while no slot changed hands: if that job waits for this one, neither can go on",
             );
         }
-        me.is_near = pause <= NEAR;
+        me.measures_room = pause < LONGEST_PAUSE;
         std::thread::sleep(pause);
     }
 }
@@ -252,7 +250,8 @@ fn take(
     }
     let mut failed = None;
     for slot in slots {
-        let taken = if store.layout.extra().any(|extra| extra == *slot) {
+        let is_extra = store.layout.extra().any(|extra| extra == *slot);
+        let taken = if is_extra {
             take_extra(store, policy, me, observer, *slot)
         } else {
             let grant = |lock| Grant { slot: *slot, lock, lender: None, rank: None, starting: None };
@@ -263,6 +262,8 @@ fn take(
                 store.renew_loan(*slot);
                 return Ok(Some((Held { grant: Some(grant), resources }, turn)));
             }
+            // No room, or another extra job starts now: that holds for every other extra slot too.
+            Ok(None) if is_extra => break,
             Ok(None) => {}
             // A sandbox can deny a slot that no job used yet. The others are still there.
             Err(error)
@@ -309,7 +310,7 @@ fn take_extra(
     observer: &mut Observer,
     slot: SlotIndex,
 ) -> io::Result<Option<Grant>> {
-    // Its holder is between two lines of this function, so a waiter that finds it taken looks again soon.
+    // Its holder keeps it until it has named its job, so a waiter that finds it taken looks again soon.
     let Some(extras) = store.take(&store.extras_path())? else {
         return Ok(None);
     };

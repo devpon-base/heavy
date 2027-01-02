@@ -17,6 +17,12 @@ const SPIN_UP_SECONDS: f64 = 0.5;
 /// Less and less is expected of a running job that no run is known of. After this long it counts as what it uses.
 const UNKNOWN_SECONDS: f64 = 60.0;
 const CLOCK_CORRECTION: f64 = 60.0;
+/// A job is past its peak once it is a quarter older than any recent run was when it last used much memory.
+const PAST_PEAK_FACTOR: f64 = 1.25;
+const PAST_PEAK_SECONDS: f64 = 5.0;
+/// Some jobs of many cores take a while to use them, and until then the cores look idle. So all jobs together are
+/// expected to use at most this many times the cores there are.
+const MOST_CORES_EXPECTED: f64 = 2.0;
 /// 100 pages of 16 KiB a second: under it two more jobs slowed the others by 2%, over it by 60% to 90%.
 const MOST_SWAP_IN_BYTES: f64 = 1_638_400.0;
 /// The share of time in which some process may stand still for lack of memory.
@@ -30,6 +36,9 @@ pub struct Room {
     pub learned: HashMap<GroupKey, Forecast>,
     pub memory_bytes: u64,
     pub headroom_bytes: u64,
+    pub cores: f64,
+    /// Whether the job may start although no core is idle.
+    pub shares_cores: bool,
     /// `None` until this waiter has two readings some time apart.
     pub rates: Option<Rates>,
     /// Since when memory was last seen to be short, in seconds. `None` when it was not.
@@ -62,23 +71,38 @@ impl Room {
         demand.forecast.or_else(learned).unwrap_or_else(|| {
             let still_to_come = (1.0 - age / UNKNOWN_SECONDS).max(0.0);
             let bytes = UNKNOWN_MEMORY.min(self.memory_bytes / 4) as f64 * still_to_come;
-            Forecast { memory_mib: (bytes / MIB as f64) as u32, centicores: 100 }
+            Forecast { memory_mib: (bytes / MIB as f64) as u32, centicores: 100, grows_seconds: u32::MAX }
         })
     }
 }
 
-pub fn fits(view: &View, room: &Room) -> bool {
+fn margin(room: &Room) -> u64 {
+    LEAST_MARGIN.max((room.memory_bytes as f64 * MARGIN_SHARE) as u64)
+}
+
+/// Whether the job would fit if the running ones took nothing more.
+pub fn fits_alone(room: &Room) -> bool {
     let Some(rates) = room.rates else { return false };
     if rates.show_short_memory() || room.calm_seconds.is_some_and(|seconds| seconds < CALM_SECONDS) {
         return false;
     }
     let mine = room.forecast(room.mine, 0.0);
+    (room.shares_cores || rates.idle_cores >= mine.cores().min(1.0))
+        && u64::from(mine.memory_mib) * MIB + margin(room) <= room.headroom_bytes
+}
+
+pub fn fits(view: &View, room: &Room) -> bool {
+    let Some(rates) = room.rates.filter(|_| fits_alone(room)) else { return false };
+    let mine = room.forecast(room.mine, 0.0);
     let busy: Vec<Running> =
         view.slots.iter().enumerate().filter_map(|(slot, state)| running(view, room, slot, state)).collect();
     // The part of a job's cores that the idle time does not show, because the job is younger than the measurement.
     let unseen = |job: &Running| (1.0 - (job.age - SPIN_UP_SECONDS) / rates.over_seconds).clamp(0.0, 1.0);
-    let claimed_cores: f64 = busy.iter().map(|job| unseen(job) * f64::from(job.forecast.centicores) / 100.0).sum();
-    if rates.idle_cores - claimed_cores < (f64::from(mine.centicores) / 100.0).min(1.0) {
+    let claimed_cores: f64 = busy.iter().map(|job| unseen(job) * job.forecast.cores()).sum();
+    let expected_cores = mine.cores() + busy.iter().map(|job| job.forecast.cores()).sum::<f64>();
+    let cores_are_taken =
+        rates.idle_cores - claimed_cores < mine.cores().min(1.0) || expected_cores > room.cores * MOST_CORES_EXPECTED;
+    if cores_are_taken && !room.shares_cores {
         return false;
     }
     // Copies of one command often grow alike, so what one has reached counts for all of them.
@@ -87,10 +111,13 @@ pub fn fits(view: &View, room: &Room) -> bool {
         let most = reached.map(|job| job.footprint.all_bytes).max().unwrap_or(0);
         (u64::from(forecast.memory_mib) * MIB).max(most + most / 4)
     };
-    let promised: u64 =
-        busy.iter().map(|job| need(job.group, job.forecast).saturating_sub(job.footprint.resident_bytes)).sum();
-    let margin = LEAST_MARGIN.max((room.memory_bytes as f64 * MARGIN_SHARE) as u64);
-    need(room.mine.group, mine) + promised + margin <= room.headroom_bytes
+    let still_to_come = |job: &Running| {
+        let is_past_peak = job.age > f64::from(job.forecast.grows_seconds) * PAST_PEAK_FACTOR + PAST_PEAK_SECONDS;
+        let most = if is_past_peak { job.footprint.all_bytes } else { need(job.group, job.forecast) };
+        most.saturating_sub(job.footprint.resident_bytes)
+    };
+    let promised: u64 = busy.iter().map(still_to_come).sum();
+    need(room.mine.group, mine) + promised + margin(room) <= room.headroom_bytes
 }
 
 struct Running {
@@ -137,7 +164,7 @@ mod tests {
     const GUEST: u64 = 6144 * MIB;
 
     fn demand(memory_mib: u32, centicores: u32, group: u32) -> Demand {
-        Demand { group: Some(GroupKey(group)), forecast: Some(Forecast { memory_mib, centicores }) }
+        Demand { group: Some(GroupKey(group)), forecast: Some(Forecast { memory_mib, centicores, grows_seconds: 600 }) }
     }
 
     fn busy(age: f64, demand: Option<Demand>) -> SlotState {
@@ -168,6 +195,8 @@ mod tests {
             learned: HashMap::new(),
             memory_bytes: GUEST,
             headroom_bytes: headroom_mib * MIB,
+            cores: 4.0,
+            shares_cores: false,
             rates: Some(Rates { over_seconds: 1.0, idle_cores, swap_in_bytes: 0.0, stalled_share: 0.0 }),
             calm_seconds: None,
             footprints: jobs
@@ -247,8 +276,34 @@ mod tests {
         let new = Demand { group: Some(GroupKey(3)), forecast: None };
         let (view, mut room) = look(new, 2600, 4.0, &[(5.0, Some(new), 80); 4]);
         assert!(!fits(&view, &room), "five unknown jobs could take 7680 MiB");
-        room.learned.insert(GroupKey(3), Forecast { memory_mib: 128, centicores: 25 });
+        room.learned.insert(GroupKey(3), Forecast { memory_mib: 128, centicores: 25, grows_seconds: 600 });
         assert!(fits(&view, &room));
+    }
+
+    #[test]
+    fn a_job_past_its_peak_gives_back_what_it_no_longer_needs() {
+        let forecast = Some(Forecast { memory_mib: 4000, centicores: 25, grows_seconds: 60 });
+        let build = Demand { group: None, forecast };
+        let small = demand(128, 25, 1);
+        assert!(!with(small, 4000, 4.0, &[(79.0, Some(build), 300)]), "3700 MiB may still come");
+        assert!(with(small, 4000, 4.0, &[(81.0, Some(build), 300)]));
+    }
+
+    #[test]
+    fn wide_jobs_that_do_not_work_yet_still_count() {
+        let wide = demand(128, 300, 1);
+        assert!(with(wide, 5000, 4.0, &[(30.0, Some(wide), 128)]));
+        assert!(!with(wide, 5000, 4.0, &[(30.0, Some(wide), 128); 2]), "nine cores of work on four");
+    }
+
+    #[test]
+    fn a_job_that_may_share_busy_cores_still_needs_memory() {
+        let (view, mut room) = look(demand(1000, 100, 1), 2100, 0.0, &[]);
+        assert!(!fits(&view, &room));
+        room.shares_cores = true;
+        assert!(fits(&view, &room));
+        room.headroom_bytes = 2000 * MIB;
+        assert!(!fits(&view, &room));
     }
 
     #[test]
