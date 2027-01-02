@@ -32,17 +32,6 @@ Every coding agent starts test suites as if it had the machine to itself. With t
 
 `heavy` is one queue for all of them:
 
-```mermaid
-flowchart LR
-  A[agent in api] --> Q
-  B[agent in web] --> Q
-  C[agent in ios] --> Q
-  D[agent in docs] --> Q
-  Q{{heavy}} --> N[3 slots for any job]
-  Q --> S[1 slot kept for short checks]
-  Q -. while the machine has room .-> E[up to 4 extra slots]
-```
-
 | What you get | How |
 | --- | --- |
 | **A few slots for the whole machine** | Four by default, across every project and agent |
