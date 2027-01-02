@@ -216,6 +216,39 @@ fn a_job_that_waited_for_a_resource_past_the_end_of_the_job_around_it_shares_no_
 
 /// A holder of an older version writes no name, so it could be the job around this one.
 #[test]
+fn a_job_that_waited_past_the_end_of_the_job_around_it_waits_for_that_ones_resource_too() {
+    let limiter = Limiter::new(3);
+    let mut gpu = needs(&limiter, "gpu", HOLD).hold();
+    let nested = format!("heavy --resource db --resource gpu sh -c '{}' &", says("nested"));
+    let outer = needs(&limiter, "db", &format!("{nested} wait-for end")).start();
+    common::wait_until("the nested job", || outer.stderr().contains("may use gpu"));
+    limiter.touch("end");
+    outer.expect_exit(0);
+    let mut next = needs(&limiter, "db", HOLD).hold();
+    gpu.release();
+    gpu.expect_exit(0);
+    limiter.assert_trace_stays(&[]);
+    next.release();
+    next.expect_exit(0);
+    limiter.wait_for_trace(&["nested"]);
+}
+
+#[test]
+fn a_file_on_the_path_that_cannot_run_does_not_hide_the_script_that_does() {
+    let limiter = Limiter::new(3);
+    limiter.tool("build", &format!("#!/bin/sh\n# heavy: resource=license\n{}\n", says("build")));
+    std::fs::create_dir(limiter.root.join("first")).unwrap();
+    std::fs::write(limiter.root.join("first/build"), "no program").unwrap();
+    let mut holder = licensed(&limiter, HOLD).hold();
+    let path = format!("{}:{}:/usr/bin:/bin", limiter.root.join("first").display(), limiter.root.join("bin").display());
+    let build = limiter.queue("license", limiter.heavy(&["build"]).env("PATH", &path));
+    limiter.assert_trace_stays(&[]);
+    holder.release();
+    build.expect_exit(0);
+    assert_eq!(limiter.trace(), ["build"]);
+}
+
+#[test]
 fn a_nested_job_is_refused_a_resource_whose_holder_has_no_name() {
     let limiter = Limiter::new(4);
     let _holder = limiter.lock_file("gpu.lock", "");

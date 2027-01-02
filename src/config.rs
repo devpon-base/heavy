@@ -142,7 +142,7 @@ pub struct Loaded {
 const DEFAULT_WRAPPERS: [&str; 4] = ["env", "nice", "timeout", "gtimeout"];
 const DEFAULT_NEVER_RESTART_ENV: &str = "(DSN|DATABASE_URL|INTEGRATION)$";
 const DEFAULT_RESTARTABLE: [(&str, &str); 6] = [
-    (r"go (-C \S+ )?(vet|build|test)\b", r"\s-(test\.)?fuzz\b"),
+    (r"go (-C \S+ )?(vet|build|test)\b", r"\s--?(test\.)?fuzz\b"),
     (r"(go tool )?golangci-lint run\b", r"\s--fix\b"),
     (r"cargo (check|clippy|nextest run|test)\b", r"\s--fix\b"),
     (r"(npx |bunx |pnpm (-C \S+ )?exec )?(tsc|vitest run|biome (ci|check|lint))\b", r"\s(--write|--fix|-u|--update)\b"),

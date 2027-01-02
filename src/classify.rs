@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
@@ -15,6 +16,8 @@ use crate::model::{CommandKey, ResourceName};
 pub trait Files {
     fn is_dir(&self, path: &Path) -> bool;
     fn is_file(&self, path: &Path) -> bool;
+    /// Whether a search of the PATH stops at this file.
+    fn is_executable(&self, path: &Path) -> bool;
     /// The first `limit` bytes of a regular file.
     fn head(&self, path: &Path, limit: usize) -> Option<Vec<u8>>;
 }
@@ -101,7 +104,7 @@ pub fn script_text(
     } else {
         std::env::split_paths(path_var?)
             .map(|directory| directory.join(program))
-            .find(|candidate| files.is_file(candidate))
+            .find(|candidate| files.is_executable(candidate))
     };
     if let Some(path) = resolved.filter(|path| files.head(path, 2).as_deref() == Some(b"#!")) {
         return files.head(&path, SCRIPT_BYTES);
@@ -288,6 +291,10 @@ impl Files for Disk {
         path.is_file()
     }
 
+    fn is_executable(&self, path: &Path) -> bool {
+        path.metadata().is_ok_and(|data| data.is_file() && data.permissions().mode() & 0o111 != 0)
+    }
+
     fn head(&self, path: &Path, limit: usize) -> Option<Vec<u8>> {
         // Opening a named pipe would wait for a writer.
         if !path.is_file() {
@@ -316,6 +323,9 @@ mod tests {
         }
         fn is_file(&self, path: &Path) -> bool {
             self.files.iter().any(|(file, _)| Path::new(file) == path)
+        }
+        fn is_executable(&self, path: &Path) -> bool {
+            self.is_file(path)
         }
         fn head(&self, path: &Path, limit: usize) -> Option<Vec<u8>> {
             let (_, text) = self.files.iter().find(|(file, _)| Path::new(file) == path)?;
@@ -485,6 +495,7 @@ mod tests {
             "go run ./seed",
             "go test -fuzz FuzzParse ./a",
             "go test -test.fuzz=FuzzParse ./a",
+            "go test --fuzz=FuzzParse ./a",
             "cargo clippy --fix",
             "biome check --write",
             "vitest",

@@ -167,6 +167,15 @@ fn holder_of(store: &Store, name: &ResourceName, looks: u32) -> Holder {
     Holder::Unnamed
 }
 
+/// Whether the jobs around this one still hold what it relies on them for. A step can outlive its job while it
+/// waits, and the resource is then another job's.
+pub fn still_covers(store: &Store, needs: &BTreeSet<ResourceName>, around: &AncestorResources) -> bool {
+    needs
+        .iter()
+        .filter_map(|name| Some((name, around.held.get(name)?)))
+        .all(|(name, holder)| matches!(holder_of(store, name, 1), Holder::Named(now) if now == *holder))
+}
+
 /// The nearest running job this process is part of, and the resources the jobs around it hold.
 ///
 /// `needs` and `configured` name the resources to look at. Only a job that needs one, or that

@@ -42,6 +42,8 @@ enum Outcome {
     Done(i32),
     /// A short job ran over its limit and was stopped for certain, so it starts again as a normal one.
     Again,
+    /// A job around this one ended while it waited, with a resource this one relied on. So it looks where it is again.
+    Uncovered,
 }
 
 /// Runs the job and gives the exit code of `heavy`.
@@ -81,6 +83,9 @@ pub fn run(context: &Context, request: &Request) -> i32 {
             Outcome::Done(code) => return code,
             Outcome::Again => {
                 lane = Lane::Normal;
+                nesting = place::locate(context.store, &context.inherited, &request.needs, configured());
+            }
+            Outcome::Uncovered => {
                 nesting = place::locate(context.store, &context.inherited, &request.needs, configured());
             }
         }
@@ -166,6 +171,9 @@ impl Job<'_> {
                 return Outcome::Done(CANNOT_QUEUE);
             }
         };
+        if !place::still_covers(store, &request.needs, &self.nesting.ancestors_hold) {
+            return Outcome::Uncovered;
+        }
         let waited = asked.elapsed();
         let (started, started_epoch, start_ns) = (Instant::now(), epoch_seconds(), now_ns());
         let me = sys::own_pid();
@@ -202,6 +210,8 @@ impl Job<'_> {
         let mut resources = self.nesting.ancestors_hold.held.clone();
         resources.extend(self.wait_for.iter().map(|name| (name.clone(), this_heavy)));
         name_resources(&mut command, &resources);
+        let limit = (self.lane == Lane::Short && self.slot != SlotNeed::Shared)
+            .then(|| Duration::try_from_secs_f64(config.short_seconds).unwrap_or(Duration::MAX));
         sys::forward_stop_signals();
         // The locks are close-on-exec, so a server the job leaves running cannot hold the slot after the job ends.
         let child = match command.spawn() {
@@ -221,8 +231,6 @@ impl Job<'_> {
             // No thread to spare: the job goes on under its locks, without a limit.
             let _ = sender.send(sys::wait_for_exit(child));
         }
-        let limit = (self.lane == Lane::Short && self.slot != SlotNeed::Shared)
-            .then(|| Duration::try_from_secs_f64(config.short_seconds).unwrap_or(Duration::MAX));
         // A job can end just after the limit passed, and then it must not start again.
         let in_time = limit.map(|limit| exits.recv_timeout(limit).or_else(|_| exits.try_recv()));
         let (exit, cut, stopped_whole_tree) = match in_time {
