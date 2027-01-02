@@ -1,28 +1,56 @@
-# heavy
+<div align="center">
 
-Run many coding agents on one machine without them running it into the ground.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/hero-dark.svg">
+  <img src="assets/hero-light.svg" alt="heavy: Porter the walrus lets one waiting command through at a time" width="720">
+</picture>
 
-`heavy` is a queue for test suites and builds. Put it in front of a command, and the command waits for a free slot on the machine, runs, and returns its own exit code.
+**Run many coding agents on one machine without them running it into the ground.**
 
-```sh
-heavy go test ./...
-heavy --short cargo test parser
+[![CI](https://github.com/devpon-base/heavy/actions/workflows/ci.yml/badge.svg)](https://github.com/devpon-base/heavy/actions/workflows/ci.yml)
+[![License: MIT or Apache-2.0](https://img.shields.io/badge/license-MIT%20or%20Apache--2.0-blue)](#license)
+[![Rust 1.85+](https://img.shields.io/badge/rust-1.85%2B-orange)](Cargo.toml)
+![macOS and Linux](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey)
+
+[Install](#install) · [Use](#use) · [Tell your agents](#tell-your-agents) · [Does it help?](#does-it-help) · [Docs](#documentation)
+
+</div>
+
+Put `heavy` in front of a test suite or a build. It waits for a free slot on the machine, runs the command, and returns the command's own exit code.
+
+```console
+$ heavy pnpm build
+heavy: all 3 slots busy, waiting (pid 42804 since 11:08:43 in api; pid 42847 since 11:08:43 in web; pid 42952 since 11:08:43 in ios)
+heavy: got slot 1 after 6s
 ```
 
-It is one small binary for macOS and Linux. There is no daemon, no server and nothing to set up.
+One small binary. No daemon, no server, nothing to set up.
 
 ## Why
 
-Every coding agent starts test suites as if it had the machine to itself. With ten or twenty agents in a dozen checkouts, the suites overlap, memory runs out, the machine swaps, and everything slows down together. Tests then fail on timeouts, and the agents run them again.
+Every coding agent starts test suites as if it had the machine to itself. With ten or twenty agents, the suites overlap, memory runs out and the machine swaps. Tests then fail on timeouts, and the agents run them again.
 
-`heavy` is the one place that sees all of it:
+`heavy` is one queue for all of them:
 
-- **A few slots for the whole machine.** Four by default, across every project and agent.
-- **More when there is room.** Up to four extra jobs start while load, memory, idle cores and swap activity all say that the machine can take them.
-- **Short checks do not wait behind long suites.** One slot is kept for them.
-- **Projects share fairly.** The next slot goes to the directory that used the slots least in the last hour.
-- **One at a time where it matters.** A simulator, a license or a staging database can be held by one job only.
-- **Crash-proof.** The kernel holds the locks. Kill any process at any moment and its slot is free again.
+```mermaid
+flowchart LR
+  A[agent in api] --> Q
+  B[agent in web] --> Q
+  C[agent in ios] --> Q
+  D[agent in docs] --> Q
+  Q{{heavy}} --> N[3 slots for any job]
+  Q --> S[1 slot kept for short checks]
+  Q -. while the machine has room .-> E[up to 4 extra slots]
+```
+
+| | |
+| --- | --- |
+| **A few slots for the whole machine** | Four by default, across every project and agent |
+| **More when there is room** | Up to four extra, gated on load, memory, idle cores and swapping |
+| **Short checks stay quick** | One slot is kept for them, so a typecheck does not wait behind a long suite |
+| **Fair between projects** | The next slot goes to the directory that used the slots least in the last hour |
+| **One at a time where it matters** | A simulator, a license or a staging database goes to one job only |
+| **Crash-proof** | The kernel holds the locks. Kill a job with its `heavy`, and the slot is free again |
 
 ## Install
 
@@ -30,24 +58,44 @@ Every coding agent starts test suites as if it had the machine to itself. With t
 cargo install --git https://github.com/devpon-base/heavy
 ```
 
-You need Rust 1.85 or newer.
+Needs Rust 1.85 or newer, on macOS or Linux.
 
 ## Use
 
-| Command | Effect |
+```sh
+heavy go test ./...                          # wait for a slot, then run
+heavy --short tsc --noEmit                   # at most two minutes, and safe to start twice
+heavy --resource staging-db ./e2e.sh         # also wait until no other job uses staging-db
+```
+
+See what is going on:
+
+```console
+$ heavy --status
+slot 0: busy pid 42804 since 11:08:43 in api: go test ./...
+slot 1: busy pid 42847 since 11:08:43 in web: pnpm test:e2e
+slot 2: busy pid 42952 since 11:08:43 in ios: swift test
+slot 3: busy pid 42969 since 11:08:43 in docs: tsc --noEmit
+slot 4: free
+...
+normal: 3 waiting, next 01798862924566531000-932e7e53-42989, may use slots 0 1 2
+```
+
+| Command | Shows |
 | --- | --- |
-| `heavy <command>` | wait for a slot, run, return the command's exit code |
-| `heavy --short <command>` | for a job of at most two minutes that is safe to start twice. Past the limit it is stopped and runs again as a normal job, or exits with 124 when a second start is not safe |
-| `heavy --resource NAME <command>` | also wait until no other job uses NAME |
-| `heavy --status` | who runs in each slot, who is next |
+| `heavy --status` | who runs in each slot, and who is next |
 | `heavy --report [days]` | how long jobs waited and ran |
-| `heavy --config` | the limits in force and where each comes from |
+| `heavy --config` | the limits in force, and where each comes from |
+| `heavy --help` | everything else |
 
-`heavy --help` explains the rest.
+<details>
+<summary><b>Good to know</b></summary>
 
-Scripts can nest. A `heavy` inside a `heavy` job shares the slot of the job around it, and its time limit, so wrapping a command twice does no harm.
+- **Scripts can nest.** A `heavy` inside a `heavy` job shares the slot of the job around it, so wrapping a command twice does no harm.
+- **A short job that runs over its two minutes** is stopped and runs again as a normal job. When a second start is not safe, it exits with 124.
+- **Common checks find the short lane by themselves.** `go test`, `cargo test` and the like go there when their last run was short. Set `auto_short = false` to turn that off.
 
-Common test and lint commands, such as `go test` and `cargo test`, go to the short lane by themselves when their last run was short. To turn that off, set `auto_short = false`.
+</details>
 
 ## Tell your agents
 
@@ -60,29 +108,34 @@ such as one test file or a typecheck. The command may wait for a slot, so start 
 when you have other work. Give each command its own `heavy`.
 ```
 
-If your agent supports hooks that run before a command, deny a bare `go test` or `cargo build` there and point to `heavy` in the message. Agents follow a refusal more reliably than an instruction.
+> [!TIP]
+> If your agent supports hooks that run before a command, deny a bare `go test` or `cargo build` there and name `heavy` in the message. Agents follow a refusal more reliably than an instruction.
 
 ## Does it help?
 
-When the jobs together need more memory than the machine has, yes. When everything fits, it costs time.
+**When the jobs together need more memory than the machine has, yes. When everything fits, it costs time.**
 
-Twelve simulated agents on a virtual machine with 4 CPUs and 6 GiB of memory, 98% intervals, `heavy` against no limiter:
+Twelve simulated agents on a virtual machine with 4 CPUs and 6 GiB of memory, `heavy` against no limiter, 98% intervals:
 
 | | Time until all work is done | 95% of the jobs end within |
 | --- | ---: | ---: |
-| Memory short, 3 workloads | 22% to 53% less in two, no proven difference in one | 60% to 91% less |
-| Memory short in bursts, 2 runs | no proven difference, and the average job takes 13% to 80% longer | no proven difference |
-| Everything fits, 4 runs | 9% to 46% more | 60% to 137% more |
+| **Memory short**, 3 workloads | 22% to 53% less in two, no proven difference in one | 60% to 91% less |
+| **Memory short in bursts**, 2 runs | no proven difference, and the average job takes 13% to 80% longer | no proven difference |
+| **Everything fits**, 4 runs | 9% to 46% more | 60% to 137% more |
 
 `heavy` adds about 12 ms to the start of a job. When a job ends, the next one starts about 50 ms later. [Benchmarks](docs/benchmarks.md) has every run, the method and the limits.
 
 ## Documentation
 
-- [Configuration](docs/configuration.md): every limit, resources, environment variables
-- [Design](docs/design.md): how it decides, known limits, alternatives considered
-- [Benchmarks](docs/benchmarks.md): method, results, how to repeat them
-- [Contributing](CONTRIBUTING.md) and [security](SECURITY.md)
+| | |
+| --- | --- |
+| [Configuration](docs/configuration.md) | every limit, resources, environment variables |
+| [Design](docs/design.md) | how it decides, known limits, alternatives considered |
+| [Benchmarks](docs/benchmarks.md) | method, results, how to repeat them |
+| [Contributing](CONTRIBUTING.md) | build, test, propose a change |
+| [Brand](assets/brand.md) | Porter the walrus, the logo, colours, files to use |
+| [Security](SECURITY.md) | report a vulnerability |
 
 ## License
 
-Licensed under either of [Apache License 2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your option. Contributions are accepted under the same terms.
+[MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), at your option. Contributions are accepted under the same terms.

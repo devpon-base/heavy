@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="136" height="136" viewBox="-4 2 136 136" role="img">
+<title>Porter, the heavy walrus</title>
+<path fill="#fff5dc" stroke="#191927" stroke-width="6" stroke-linejoin="round" d="M20 73C19 104 27 121 45 131Q47.5 132.5 46.5 129C41 112 44 87 46 68ZM108 73C109 104 101 121 83 131Q80.5 132.5 81.5 129C87 112 84 87 82 68Z"/>
+<g class="body">
+<path fill="#ff6535" stroke="#191927" stroke-width="6" stroke-linejoin="round" d="M14 75C16 40 21 9 64 9S112 40 114 75L64 57Z"/>
+<g class="gaze">
+<g class="eyes">
+<path fill="#191927" d="M30 35H44V40A7 7 0 0 1 30 40ZM84 35H98V40A7 7 0 0 1 84 40Z"/>
+</g>
+<g class="bar">
+<path fill="#ffb638" stroke="#191927" stroke-width="6" stroke-linejoin="round" d="M64 55C36 55 7 67 7 85C7 92 13 94 25 94C45 94 56 90 64 80C72 90 83 94 103 94C115 94 121 92 121 85C121 67 92 55 64 55Z"/>
+<circle cx="28" cy="79" r="3.1" fill="#191927"/>
+<circle cx="40" cy="74" r="3.1" fill="#191927"/>
+<circle cx="88" cy="74" r="3.1" fill="#191927"/>
+<circle cx="100" cy="79" r="3.1" fill="#191927"/>
+</g>
+<path fill="#191927" d="M48 52Q48 47 55 47H73Q80 47 80 52C80 59 70 66 64 66S48 59 48 52Z"/>
+</g>
+</g>
+</svg>

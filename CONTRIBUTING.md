@@ -1,6 +1,6 @@
 # Contributing
 
-You need Rust 1.85 or newer. Python 3.9 or newer is needed only for the experiments in `harness/`.
+`heavy` and its tests are Rust, and you need version 1.85 or newer. The experiments in `harness/` are Python 3.9 on purpose: they check the binary from outside and share no code with it, and nothing in them ships. You need Python only to run those.
 
 ```sh
 cargo fmt --check

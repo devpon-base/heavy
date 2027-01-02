@@ -1,0 +1,388 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="360" viewBox="0 0 1200 360" role="img">
+<title>heavy</title>
+<style>
+.lead {animation: movelead 7.36s linear infinite;}
+@keyframes movelead {
+0.000000% {transform: matrix(1,0,0,1,0,0);}
+40.217391% {transform: matrix(1,0,0,1,0,0);}
+40.760870% {transform: matrix(1,0,0,1,0.6,0);}
+41.304348% {transform: matrix(1,0,0,1,2.4,0);}
+41.847826% {transform: matrix(1,0,0,1,5.4,0);}
+42.391304% {transform: matrix(1,0,0,1,9.6,0);}
+42.934783% {transform: matrix(1,0,0,1,15,0);}
+43.478261% {transform: matrix(1,0,0,1,21.6,0);}
+44.021739% {transform: matrix(1,0,0,1,29.4,0);}
+44.565217% {transform: matrix(1,0,0,1,38.4,0);}
+45.108696% {transform: matrix(1,0,0,1,48,0);}
+45.652174% {transform: matrix(1,0,0,1,57.6,0);}
+46.195652% {transform: matrix(1,0,0,1,67.2,0);}
+46.739130% {transform: matrix(1,0,0,1,76.8,0);}
+47.282609% {transform: matrix(1,0,0,1,86.4,0);}
+47.826087% {transform: matrix(1,0,0,1,96,0);}
+48.369565% {transform: matrix(1,0,0,1,105.6,0);}
+48.913043% {transform: matrix(1,0,0,1,115.2,0);}
+49.456522% {transform: matrix(1,0,0,1,124.8,0);}
+50.000000% {transform: matrix(1,0,0,1,134.4,0);}
+50.543478% {transform: matrix(1,0,0,1,144,0);}
+51.086957% {transform: matrix(1,0,0,1,153.6,0);}
+51.630435% {transform: matrix(1,0,0,1,163.2,0);}
+52.173913% {transform: matrix(1,0,0,1,172.8,0);}
+52.717391% {transform: matrix(1,0,0,1,182.4,0);}
+53.260870% {transform: matrix(1,0,0,1,192,0);}
+53.804348% {transform: matrix(1,0,0,1,201.6,0);}
+54.347826% {transform: matrix(1,0,0,1,211.2,0);}
+54.891304% {transform: matrix(1,0,0,1,220.8,0);}
+55.434783% {transform: matrix(1,0,0,1,230.4,0);}
+55.978261% {transform: matrix(1,0,0,1,240,0);}
+56.521739% {transform: matrix(1,0,0,1,249.6,0);}
+57.065217% {transform: matrix(1,0,0,1,259.2,0);}
+57.608696% {transform: matrix(1,0,0,1,268.8,0);}
+58.152174% {transform: matrix(1,0,0,1,278.4,0);}
+58.695652% {transform: matrix(1,0,0,1,288,0);}
+59.239130% {transform: matrix(1,0,0,1,297.6,0);}
+59.782609% {transform: matrix(1,0,0,1,307.2,0);}
+60.326087% {transform: matrix(1,0,0,1,316.8,0);}
+60.869565% {transform: matrix(1,0,0,1,326.4,0);}
+61.413043% {transform: matrix(1,0,0,1,336,0);}
+61.956522% {transform: matrix(1,0,0,1,345.6,0);}
+62.500000% {transform: matrix(1,0,0,1,355.2,0);}
+63.043478% {transform: matrix(1,0,0,1,364.8,0);}
+63.586957% {transform: matrix(1,0,0,1,374.4,0);}
+64.130435% {transform: matrix(1,0,0,1,384,0);}
+64.673913% {transform: matrix(1,0,0,1,393.6,0);}
+65.217391% {transform: matrix(1,0,0,1,403.2,0);}
+65.760870% {transform: matrix(1,0,0,1,412.8,0);}
+66.304348% {transform: matrix(1,0,0,1,422.4,0);}
+100.000000% {transform: matrix(1,0,0,1,422.4,0);}
+}
+.line {animation: moveline 7.36s linear infinite;}
+@keyframes moveline {
+0.000000% {transform: matrix(1,0,0,1,0,0);}
+68.478261% {transform: matrix(1,0,0,1,0,0);}
+69.021739% {transform: matrix(1,0,0,1,1.06717,0);}
+69.565217% {transform: matrix(1,0,0,1,4.09444,0);}
+70.108696% {transform: matrix(1,0,0,1,8.82048,0);}
+70.652174% {transform: matrix(1,0,0,1,14.98392,0);}
+71.195652% {transform: matrix(1,0,0,1,22.32343,0);}
+71.739130% {transform: matrix(1,0,0,1,30.57765,0);}
+72.282609% {transform: matrix(1,0,0,1,39.48524,0);}
+72.826087% {transform: matrix(1,0,0,1,48.78486,0);}
+73.369565% {transform: matrix(1,0,0,1,58.21514,0);}
+73.913043% {transform: matrix(1,0,0,1,67.51476,0);}
+74.456522% {transform: matrix(1,0,0,1,76.42235,0);}
+75.000000% {transform: matrix(1,0,0,1,84.67657,0);}
+75.543478% {transform: matrix(1,0,0,1,92.01608,0);}
+76.086957% {transform: matrix(1,0,0,1,98.17952,0);}
+76.630435% {transform: matrix(1,0,0,1,102.90556,0);}
+77.173913% {transform: matrix(1,0,0,1,105.93283,0);}
+77.717391% {transform: matrix(1,0,0,1,107,0);}
+100.000000% {transform: matrix(1,0,0,1,107,0);}
+}
+.permit {animation: movepermit 7.36s linear infinite;}
+@keyframes movepermit {
+0.000000% {opacity: 0;}
+26.086957% {opacity: 0;}
+26.630435% {opacity: 0.07407;}
+27.173913% {opacity: 0.25926;}
+27.717391% {opacity: 0.5;}
+28.260870% {opacity: 0.74074;}
+28.804348% {opacity: 0.92593;}
+29.347826% {opacity: 1.0;}
+100.000000% {opacity: 1;}
+}
+.gate {animation: movegate 7.36s linear infinite;}
+@keyframes movegate {
+0.000000% {transform: matrix(1,0,0,1,0,0);}
+32.608696% {transform: matrix(1,0,0,1,0,0);}
+33.152174% {transform: matrix(1,0,0,1,0,-0.95556);}
+33.695652% {transform: matrix(1,0,0,1,0,-3.64444);}
+34.239130% {transform: matrix(1,0,0,1,0,-7.8);}
+34.782609% {transform: matrix(1,0,0,1,0,-13.15556);}
+35.326087% {transform: matrix(1,0,0,1,0,-19.44444);}
+35.869565% {transform: matrix(1,0,0,1,0,-26.4);}
+36.413043% {transform: matrix(1,0,0,1,0,-33.75556);}
+36.956522% {transform: matrix(1,0,0,1,0,-41.24444);}
+37.500000% {transform: matrix(1,0,0,1,0,-48.6);}
+38.043478% {transform: matrix(1,0,0,1,0,-55.55556);}
+38.586957% {transform: matrix(1,0,0,1,0,-61.84444);}
+39.130435% {transform: matrix(1,0,0,1,0,-67.2);}
+39.673913% {transform: matrix(1,0,0,1,0,-71.35556);}
+40.217391% {transform: matrix(1,0,0,1,0,-74.04444);}
+40.760870% {transform: matrix(1,0,0,1,0,-75);}
+41.304348% {transform: matrix(1,0,0,1,0,-74.77778);}
+41.847826% {transform: matrix(1,0,0,1,0,-74.22222);}
+42.391304% {transform: matrix(1,0,0,1,0,-73.5);}
+42.934783% {transform: matrix(1,0,0,1,0,-72.77778);}
+43.478261% {transform: matrix(1,0,0,1,0,-72.22222);}
+44.021739% {transform: matrix(1,0,0,1,0,-72);}
+54.347826% {transform: matrix(1,0,0,1,0,-72);}
+54.891304% {transform: matrix(1,0,0,1,0,-69.928);}
+55.434783% {transform: matrix(1,0,0,1,0,-64.304);}
+55.978261% {transform: matrix(1,0,0,1,0,-56.016);}
+56.521739% {transform: matrix(1,0,0,1,0,-45.952);}
+57.065217% {transform: matrix(1,0,0,1,0,-35);}
+57.608696% {transform: matrix(1,0,0,1,0,-24.048);}
+58.152174% {transform: matrix(1,0,0,1,0,-13.984);}
+58.695652% {transform: matrix(1,0,0,1,0,-5.696);}
+59.239130% {transform: matrix(1,0,0,1,0,-0.072);}
+59.782609% {transform: matrix(1,0,0,1,0,2);}
+60.326087% {transform: matrix(1,0,0,1,0,1.85185);}
+60.869565% {transform: matrix(1,0,0,1,0,1.48148);}
+61.413043% {transform: matrix(1,0,0,1,0,1);}
+61.956522% {transform: matrix(1,0,0,1,0,0.51852);}
+62.500000% {transform: matrix(1,0,0,1,0,0.14815);}
+63.043478% {transform: matrix(1,0,0,1,0,0);}
+100.000000% {transform: matrix(1,0,0,1,0,0);}
+}
+.body {animation: movebody 7.36s linear infinite;}
+@keyframes movebody {
+0.000000% {transform: matrix(1,0,0,1,0,0);}
+19.565217% {transform: matrix(1,0,0,1,0,0);}
+20.108696% {transform: matrix(0.99957,0,0,1.00208,0.0276,-0.31654);}
+20.652174% {transform: matrix(0.99862,0,0,1.00667,0.08832,-1.01292);}
+21.195652% {transform: matrix(0.99767,0,0,1.01126,0.14904,-1.7093);}
+21.739130% {transform: matrix(0.99724,0,0,1.01334,0.17664,-2.02584);}
+22.282609% {transform: matrix(0.99787,0,0,1.01027,0.13605,-1.56032);}
+22.826087% {transform: matrix(0.99955,0,0,1.00219,0.02904,-0.33305);}
+23.369565% {transform: matrix(1.00191,0,0,0.99077,-0.12225,1.40205);}
+23.913043% {transform: matrix(1.00462,0,0,0.97767,-0.29568,3.39108);}
+24.456522% {transform: matrix(1.00733,0,0,0.96457,-0.46911,5.38011);}
+25.000000% {transform: matrix(1.00969,0,0,0.95315,-0.6204,7.11521);}
+25.543478% {transform: matrix(1.01137,0,0,0.94507,-0.72741,8.34248);}
+26.086957% {transform: matrix(1.012,0,0,0.942,-0.768,8.808);}
+27.173913% {transform: matrix(1.012,0,0,0.942,-0.768,8.808);}
+27.717391% {transform: matrix(1.01148,0,0,0.94449,-0.735,8.42953);}
+28.260870% {transform: matrix(1.01012,0,0,0.95106,-0.648,7.43175);}
+28.804348% {transform: matrix(1.0082,0,0,0.96035,-0.525,6.02109);}
+29.347826% {transform: matrix(1.006,0,0,0.971,-0.384,4.404);}
+29.891304% {transform: matrix(1.0038,0,0,0.98165,-0.243,2.78691);}
+30.434783% {transform: matrix(1.00188,0,0,0.99094,-0.12,1.37625);}
+30.978261% {transform: matrix(1.00052,0,0,0.99751,-0.033,0.37847);}
+31.521739% {transform: matrix(1,0,0,1,0,0);}
+100.000000% {transform: matrix(1,0,0,1,0,0);}
+}
+.gaze {animation: movegaze 7.36s linear infinite;}
+@keyframes movegaze {
+0.000000% {transform: matrix(1,0,0,1,0,0);}
+13.043478% {transform: matrix(1,0,0,1,0,0);}
+13.586957% {transform: matrix(1,0,0,1,-0.06445,0.05371);}
+14.130435% {transform: matrix(1,0,0,1,-0.23438,0.19531);}
+14.673913% {transform: matrix(1,0,0,1,-0.47461,0.39551);}
+15.217391% {transform: matrix(1,0,0,1,-0.75,0.625);}
+15.760870% {transform: matrix(1,0,0,1,-1.02539,0.85449);}
+16.304348% {transform: matrix(1,0,0,1,-1.26562,1.05469);}
+16.847826% {transform: matrix(1,0,0,1,-1.43555,1.19629);}
+17.391304% {transform: matrix(1,0,0,1,-1.5,1.25);}
+19.565217% {transform: matrix(1,0,0,1,-1.5,1.25);}
+20.108696% {transform: matrix(1,0,0,1,-1.5,1.19609);}
+20.652174% {transform: matrix(1,0,0,1,-1.5,1.0775);}
+21.195652% {transform: matrix(1,0,0,1,-1.5,0.95891);}
+21.739130% {transform: matrix(1,0,0,1,-1.5,0.905);}
+22.282609% {transform: matrix(1,0,0,1,-1.5,0.98428);}
+22.826087% {transform: matrix(1,0,0,1,-1.5,1.19328);}
+23.369565% {transform: matrix(1,0,0,1,-1.5,1.48877);}
+23.913043% {transform: matrix(1,0,0,1,-1.5,1.8275);}
+24.456522% {transform: matrix(1,0,0,1,-1.5,2.16623);}
+25.000000% {transform: matrix(1,0,0,1,-1.5,2.46172);}
+25.543478% {transform: matrix(1,0,0,1,-1.5,2.67072);}
+26.086957% {transform: matrix(1,0,0,1,-1.5,2.75);}
+27.173913% {transform: matrix(1,0,0,1,-1.5,2.75);}
+27.717391% {transform: matrix(1,0,0,1,-1.5,2.68555);}
+28.260870% {transform: matrix(1,0,0,1,-1.5,2.51562);}
+28.804348% {transform: matrix(1,0,0,1,-1.5,2.27539);}
+29.347826% {transform: matrix(1,0,0,1,-1.5,2);}
+29.891304% {transform: matrix(1,0,0,1,-1.5,1.72461);}
+30.434783% {transform: matrix(1,0,0,1,-1.5,1.48438);}
+30.978261% {transform: matrix(1,0,0,1,-1.5,1.31445);}
+31.521739% {transform: matrix(1,0,0,1,-1.5,1.25);}
+42.934783% {transform: matrix(1,0,0,1,-1.5,1.25);}
+43.478261% {transform: matrix(1,0,0,1,-1.48703,1.25);}
+44.021739% {transform: matrix(1,0,0,1,-1.44948,1.25);}
+44.565217% {transform: matrix(1,0,0,1,-1.38939,1.25);}
+45.108696% {transform: matrix(1,0,0,1,-1.30883,1.25);}
+45.652174% {transform: matrix(1,0,0,1,-1.20983,1.25);}
+46.195652% {transform: matrix(1,0,0,1,-1.09445,1.25);}
+46.739130% {transform: matrix(1,0,0,1,-0.96472,1.25);}
+47.282609% {transform: matrix(1,0,0,1,-0.82271,1.25);}
+47.826087% {transform: matrix(1,0,0,1,-0.67046,1.25);}
+48.369565% {transform: matrix(1,0,0,1,-0.51001,1.25);}
+48.913043% {transform: matrix(1,0,0,1,-0.34342,1.25);}
+49.456522% {transform: matrix(1,0,0,1,-0.17274,1.25);}
+50.000000% {transform: matrix(1,0,0,1,0,1.25);}
+50.543478% {transform: matrix(1,0,0,1,0.17274,1.25);}
+51.086957% {transform: matrix(1,0,0,1,0.34342,1.25);}
+51.630435% {transform: matrix(1,0,0,1,0.51001,1.25);}
+52.173913% {transform: matrix(1,0,0,1,0.67046,1.25);}
+52.717391% {transform: matrix(1,0,0,1,0.82271,1.25);}
+53.260870% {transform: matrix(1,0,0,1,0.96472,1.25);}
+53.804348% {transform: matrix(1,0,0,1,1.09445,1.25);}
+54.347826% {transform: matrix(1,0,0,1,1.20983,1.25);}
+54.891304% {transform: matrix(1,0,0,1,1.30883,1.25);}
+55.434783% {transform: matrix(1,0,0,1,1.38939,1.25);}
+55.978261% {transform: matrix(1,0,0,1,1.44948,1.25);}
+56.521739% {transform: matrix(1,0,0,1,1.48703,1.25);}
+57.065217% {transform: matrix(1,0,0,1,1.5,1.25);}
+60.326087% {transform: matrix(1,0,0,1,1.5,1.25);}
+60.869565% {transform: matrix(1,0,0,1,1.5,1.22895);}
+61.413043% {transform: matrix(1,0,0,1,1.5,1.17035);}
+61.956522% {transform: matrix(1,0,0,1,1.46506,1.08102);}
+62.500000% {transform: matrix(1,0,0,1,1.36927,0.9678);}
+63.043478% {transform: matrix(1,0,0,1,1.22615,0.83751);}
+63.586957% {transform: matrix(1,0,0,1,1.04921,0.69697);}
+64.130435% {transform: matrix(1,0,0,1,0.85199,0.55303);}
+64.673913% {transform: matrix(1,0,0,1,0.64801,0.41249);}
+65.217391% {transform: matrix(1,0,0,1,0.45079,0.2822);}
+65.760870% {transform: matrix(1,0,0,1,0.27385,0.16898);}
+66.304348% {transform: matrix(1,0,0,1,0.13073,0.07965);}
+66.847826% {transform: matrix(1,0,0,1,0.03494,0.02105);}
+67.391304% {transform: matrix(1,0,0,1,0,0);}
+100.000000% {transform: matrix(1,0,0,1,0,0);}
+}
+.eyes {animation: moveeyes 7.36s linear infinite;}
+@keyframes moveeyes {
+0.000000% {transform: matrix(1,0,0,1,0,0);}
+13.043478% {transform: matrix(1,0,0,1,0,0);}
+13.586957% {transform: matrix(1,0,0,0.99635,-0.15039,0.23568);}
+14.130435% {transform: matrix(1,0,0,0.98672,-0.54688,0.85703);}
+14.673913% {transform: matrix(1,0,0,0.97311,-1.10742,1.73549);}
+15.217391% {transform: matrix(1,0,0,0.9575,-1.75,2.7425);}
+15.760870% {transform: matrix(1,0,0,0.94189,-2.39258,3.74951);}
+16.304348% {transform: matrix(1,0,0,0.92828,-2.95312,4.62797);}
+16.847826% {transform: matrix(1,0,0,0.91865,-3.34961,5.24932);}
+17.391304% {transform: matrix(1,0,0,0.915,-3.5,5.485);}
+22.826087% {transform: matrix(1,0,0,0.915,-3.5,5.485);}
+23.369565% {transform: matrix(1,0,0,0.8474,-3.5,8.2566);}
+23.913043% {transform: matrix(1,0,0,0.6862,-3.5,14.8658);}
+24.456522% {transform: matrix(1,0,0,0.4938,-3.5,22.7542);}
+25.000000% {transform: matrix(1,0,0,0.3326,-3.5,29.3634);}
+25.543478% {transform: matrix(1,0,0,0.265,-3.5,32.135);}
+27.173913% {transform: matrix(1,0,0,0.265,-3.5,32.135);}
+27.717391% {transform: matrix(1,0,0,0.3326,-3.5,29.3634);}
+28.260870% {transform: matrix(1,0,0,0.4938,-3.5,22.7542);}
+28.804348% {transform: matrix(1,0,0,0.6862,-3.5,14.8658);}
+29.347826% {transform: matrix(1,0,0,0.8474,-3.5,8.2566);}
+29.891304% {transform: matrix(1,0,0,0.915,-3.5,5.485);}
+42.934783% {transform: matrix(1,0,0,0.915,-3.5,5.485);}
+43.478261% {transform: matrix(1,0,0,0.915,-3.46973,5.485);}
+44.021739% {transform: matrix(1,0,0,0.915,-3.38211,5.485);}
+44.565217% {transform: matrix(1,0,0,0.915,-3.24192,5.485);}
+45.108696% {transform: matrix(1,0,0,0.915,-3.05394,5.485);}
+45.652174% {transform: matrix(1,0,0,0.915,-2.82294,5.485);}
+46.195652% {transform: matrix(1,0,0,0.915,-2.55371,5.485);}
+46.739130% {transform: matrix(1,0,0,0.915,-2.25102,5.485);}
+47.282609% {transform: matrix(1,0,0,0.915,-1.91966,5.485);}
+47.826087% {transform: matrix(1,0,0,0.915,-1.56441,5.485);}
+48.369565% {transform: matrix(1,0,0,0.915,-1.19003,5.485);}
+48.913043% {transform: matrix(1,0,0,0.915,-0.80132,5.485);}
+49.456522% {transform: matrix(1,0,0,0.915,-0.40305,5.485);}
+50.000000% {transform: matrix(1,0,0,0.915,0,5.485);}
+50.543478% {transform: matrix(1,0,0,0.915,0.40305,5.485);}
+51.086957% {transform: matrix(1,0,0,0.915,0.80132,5.485);}
+51.630435% {transform: matrix(1,0,0,0.915,1.19003,5.485);}
+52.173913% {transform: matrix(1,0,0,0.915,1.56441,5.485);}
+52.717391% {transform: matrix(1,0,0,0.915,1.91966,5.485);}
+53.260870% {transform: matrix(1,0,0,0.915,2.25102,5.485);}
+53.804348% {transform: matrix(1,0,0,0.915,2.55371,5.485);}
+54.347826% {transform: matrix(1,0,0,0.915,2.82294,5.485);}
+54.891304% {transform: matrix(1,0,0,0.915,3.05394,5.485);}
+55.434783% {transform: matrix(1,0,0,0.915,3.24192,5.485);}
+55.978261% {transform: matrix(1,0,0,0.915,3.38211,5.485);}
+56.521739% {transform: matrix(1,0,0,0.915,3.46973,5.485);}
+57.065217% {transform: matrix(1,0,0,0.915,3.5,5.485);}
+60.326087% {transform: matrix(1,0,0,0.915,3.5,5.485);}
+60.869565% {transform: matrix(1,0,0,0.91643,3.5,5.39263);}
+61.413043% {transform: matrix(1,0,0,0.92042,3.5,5.13548);}
+61.956522% {transform: matrix(1,0,0,0.92649,3.41848,4.74351);}
+62.500000% {transform: matrix(1,0,0,0.93419,3.19497,4.24669);}
+63.043478% {transform: matrix(1,0,0,0.94305,2.86101,3.67497);}
+63.586957% {transform: matrix(1,0,0,0.95261,2.44816,3.05832);}
+64.130435% {transform: matrix(1,0,0,0.96239,1.98798,2.42668);}
+64.673913% {transform: matrix(1,0,0,0.97195,1.51202,1.81003);}
+65.217391% {transform: matrix(1,0,0,0.98081,1.05184,1.23831);}
+65.760870% {transform: matrix(1,0,0,0.98851,0.63899,0.74149);}
+66.304348% {transform: matrix(1,0,0,0.99458,0.30503,0.34952);}
+66.847826% {transform: matrix(1,0,0,0.99857,0.08152,0.09237);}
+67.391304% {transform: matrix(1,0,0,1,0,0);}
+100.000000% {transform: matrix(1,0,0,1,0,0);}
+}
+.bar {animation: movebar 7.36s linear infinite;}
+@keyframes movebar {
+0.000000% {transform: matrix(1,0,0,1,0,0);}
+32.608696% {transform: matrix(1,0,0,1,0,0);}
+33.152174% {transform: matrix(1,0,0,1,0,0.06445);}
+33.695652% {transform: matrix(1,0,0,1,0,0.23438);}
+34.239130% {transform: matrix(1,0,0,1,0,0.47461);}
+34.782609% {transform: matrix(1,0,0,1,0,0.75);}
+35.326087% {transform: matrix(1,0,0,1,0,1.02539);}
+35.869565% {transform: matrix(1,0,0,1,0,1.26562);}
+36.413043% {transform: matrix(1,0,0,1,0,1.43555);}
+36.956522% {transform: matrix(1,0,0,1,0,1.5);}
+37.500000% {transform: matrix(1,0,0,1,0,1.44856);}
+38.043478% {transform: matrix(1,0,0,1,0,1.3107);}
+38.586957% {transform: matrix(1,0,0,1,0,1.11111);}
+39.130435% {transform: matrix(1,0,0,1,0,0.87449);}
+39.673913% {transform: matrix(1,0,0,1,0,0.62551);}
+40.217391% {transform: matrix(1,0,0,1,0,0.38889);}
+40.760870% {transform: matrix(1,0,0,1,0,0.1893);}
+41.304348% {transform: matrix(1,0,0,1,0,0.05144);}
+41.847826% {transform: matrix(1,0,0,1,0,0);}
+54.891304% {transform: matrix(1,0,0,1,0,0);}
+55.434783% {transform: matrix(1,0,0,1,0,-0.08309);}
+55.978261% {transform: matrix(1,0,0,1,0,-0.29738);}
+56.521739% {transform: matrix(1,0,0,1,0,-0.59038);}
+57.065217% {transform: matrix(1,0,0,1,0,-0.90962);}
+57.608696% {transform: matrix(1,0,0,1,0,-1.20262);}
+58.152174% {transform: matrix(1,0,0,1,0,-1.41691);}
+58.695652% {transform: matrix(1,0,0,1,0,-1.5);}
+59.239130% {transform: matrix(1,0,0,1,0,-1.38889);}
+59.782609% {transform: matrix(1,0,0,1,0,-1.11111);}
+60.326087% {transform: matrix(1,0,0,1,0,-0.75);}
+60.869565% {transform: matrix(1,0,0,1,0,-0.38889);}
+61.413043% {transform: matrix(1,0,0,1,0,-0.11111);}
+61.956522% {transform: matrix(1,0,0,1,0,0);}
+100.000000% {transform: matrix(1,0,0,1,0,0);}
+}
+@media (prefers-reduced-motion: reduce) {g {animation: none !important;}}
+</style>
+<g transform="translate(77 202) scale(1.285)"><g fill="#191927" fill-rule="evenodd">
+<path transform="translate(0 0)" d="M0-3V-138Q0-141 3-141H31Q34-141 34-138V-88 C41-97 51-103 66-103C90-103 101-88 101-63V-3Q101 0 98 0 H70Q67 0 67-3V-57C67-69 62-75 52-75C41-75 34-67 34-53 V-3Q34 0 31 0H3Q0 0 0-3Z"/>
+<path transform="translate(111 0)" d="M55 3C22 3 0-17 0-50C0-82 22-103 54-103 C89-103 106-80 106-49V-42Q106-39 103-39H34 C36-27 44-21 57-21Q71-21 82-30Q84-32 86-30L100-15 Q102-13 100-11Q84 3 55 3Z M34-59H74C72-72 65-78 54-78Q38-78 34-59Z"/>
+<path transform="translate(227 0)" d="M35 3C14 3 0-9 0-28S14-59 45-59H67V-61 C67-72 60-77 47-77Q33-77 18-69Q15-67 14-70L6-88 Q5-90 8-92Q27-103 53-103C86-103 100-89 100-60V-3 Q100 0 97 0H72Q69 0 69-3V-12Q58 3 35 3Z M46-19C58-19 67-27 67-38V-41H50Q32-41 32-29Q32-19 46-19Z"/>
+<path transform="translate(327 0)" d="M38-3L1-96Q-1-100 4-100H34Q37-100 38-97L57-38 L76-97Q77-100 80-100H109Q113-100 111-96L74-3 Q73 0 70 0H42Q39 0 38-3Z"/>
+<path transform="translate(445 0)" d="M39-2L1-96Q-1-100 4-100H34Q37-100 38-97L57-38 L76-97Q77-100 80-100H109Q113-100 111-96L72 4 C62 31 46 44 19 43Q7 43 0 40C-6 37-6 32-1 29 C13 20 32 20 39 2Q40 0 39-2Z"/>
+</g></g>
+<path d="M37 334H1163" stroke="#191927" stroke-opacity=".46" stroke-width="7" stroke-linecap="round"/>
+<g class="line" transform="matrix(1 0 0 1 0 0)">
+<g transform="translate(711 305)"><rect x="-32" y="-22" width="64" height="44" rx="12" fill="#ff6535"/><g fill="none" stroke="#191927" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"><rect x="-32" y="-22" width="64" height="44" rx="12"/><path d="M-14 -9L-5 0 -14 9M3 9H15"/></g></g>
+<g transform="translate(604 305)"><rect x="-32" y="-22" width="64" height="44" rx="12" fill="#ff6535"/><g fill="none" stroke="#191927" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"><rect x="-32" y="-22" width="64" height="44" rx="12"/><path d="M-14 -9L-5 0 -14 9M3 9H15"/></g></g>
+<g transform="translate(497 305)"><rect x="-32" y="-22" width="64" height="44" rx="12" fill="#ff6535"/><g fill="none" stroke="#191927" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"><rect x="-32" y="-22" width="64" height="44" rx="12"/><path d="M-14 -9L-5 0 -14 9M3 9H15"/></g></g>
+<g transform="translate(390 305)"><rect x="-32" y="-22" width="64" height="44" rx="12" fill="#ff6535"/><g fill="none" stroke="#191927" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"><rect x="-32" y="-22" width="64" height="44" rx="12"/><path d="M-14 -9L-5 0 -14 9M3 9H15"/></g></g>
+<g transform="translate(283 305)"><rect x="-32" y="-22" width="64" height="44" rx="12" fill="#ff6535"/><g fill="none" stroke="#191927" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"><rect x="-32" y="-22" width="64" height="44" rx="12"/><path d="M-14 -9L-5 0 -14 9M3 9H15"/></g></g>
+<g transform="translate(176 305)"><rect x="-32" y="-22" width="64" height="44" rx="12" fill="#ff6535"/><g fill="none" stroke="#191927" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"><rect x="-32" y="-22" width="64" height="44" rx="12"/><path d="M-14 -9L-5 0 -14 9M3 9H15"/></g></g>
+<g transform="translate(69 305)"><rect x="-32" y="-22" width="64" height="44" rx="12" fill="#ff6535"/><g fill="none" stroke="#191927" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"><rect x="-32" y="-22" width="64" height="44" rx="12"/><path d="M-14 -9L-5 0 -14 9M3 9H15"/></g></g>
+<g transform="translate(-38 305)"><rect x="-32" y="-22" width="64" height="44" rx="12" fill="#ff6535"/><g fill="none" stroke="#191927" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"><rect x="-32" y="-22" width="64" height="44" rx="12"/><path d="M-14 -9L-5 0 -14 9M3 9H15"/></g></g>
+</g>
+<g class="lead" transform="matrix(1 0 0 1 307.2 0)">
+<g transform="translate(818 305)"><rect x="-32" y="-22" width="64" height="44" rx="12" fill="#ff6535"/><g class="permit" opacity="1"><rect x="-32" y="-22" width="64" height="44" rx="12" fill="#ffb638"/></g><g fill="none" stroke="#191927" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"><rect x="-32" y="-22" width="64" height="44" rx="12"/><path d="M-14 -9L-5 0 -14 9M3 9H15"/></g></g>
+</g>
+<g class="gate" transform="matrix(1 0 0 1 0 2.0)">
+<g transform="translate(834 81) scale(1.875)"><path fill="#fff5dc" stroke="#191927" stroke-width="6" stroke-linejoin="round" d="M20 73C19 104 27 121 45 131Q47.5 132.5 46.5 129C41 112 44 87 46 68ZM108 73C109 104 101 121 83 131Q80.5 132.5 81.5 129C87 112 84 87 82 68Z"/>
+<g class="body" transform="matrix(1.0 0 0 1.0 0.0 0.0)">
+<path fill="#ff6535" stroke="#191927" stroke-width="6" stroke-linejoin="round" d="M14 75C16 40 21 9 64 9S112 40 114 75L64 57Z"/>
+<g class="gaze" transform="matrix(1 0 0 1 1.5 1.25)">
+<g class="eyes" transform="matrix(1 0 0 0.915 3.5 5.485)">
+<path fill="#191927" d="M30 35H44V40A7 7 0 0 1 30 40ZM84 35H98V40A7 7 0 0 1 84 40Z"/>
+</g>
+<g class="bar" transform="matrix(1 0 0 1 0 -1.11111)">
+<path fill="#ffb638" stroke="#191927" stroke-width="6" stroke-linejoin="round" d="M64 55C36 55 7 67 7 85C7 92 13 94 25 94C45 94 56 90 64 80C72 90 83 94 103 94C115 94 121 92 121 85C121 67 92 55 64 55Z"/>
+<circle cx="28" cy="79" r="3.1" fill="#191927"/>
+<circle cx="40" cy="74" r="3.1" fill="#191927"/>
+<circle cx="88" cy="74" r="3.1" fill="#191927"/>
+<circle cx="100" cy="79" r="3.1" fill="#191927"/>
+</g>
+<path fill="#191927" d="M48 52Q48 47 55 47H73Q80 47 80 52C80 59 70 66 64 66S48 59 48 52Z"/>
+</g>
+</g>
+</g>
+</g>
+</svg>

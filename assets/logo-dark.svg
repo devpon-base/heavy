@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1104" height="292" viewBox="48 38 1104 292" role="img">
+<title>heavy</title>
+<g transform="translate(62.88 39.5) scale(2.08)"><path fill="#fff5dc" stroke="#191927" stroke-width="6" stroke-linejoin="round" d="M20 73C19 104 27 121 45 131Q47.5 132.5 46.5 129C41 112 44 87 46 68ZM108 73C109 104 101 121 83 131Q80.5 132.5 81.5 129C87 112 84 87 82 68Z"/>
+<g class="body">
+<path fill="#ff6535" stroke="#191927" stroke-width="6" stroke-linejoin="round" d="M14 75C16 40 21 9 64 9S112 40 114 75L64 57Z"/>
+<g class="gaze">
+<g class="eyes">
+<path fill="#191927" d="M30 35H44V40A7 7 0 0 1 30 40ZM84 35H98V40A7 7 0 0 1 84 40Z"/>
+</g>
+<g class="bar">
+<path fill="#ffb638" stroke="#191927" stroke-width="6" stroke-linejoin="round" d="M64 55C36 55 7 67 7 85C7 92 13 94 25 94C45 94 56 90 64 80C72 90 83 94 103 94C115 94 121 92 121 85C121 67 92 55 64 55Z"/>
+<circle cx="28" cy="79" r="3.1" fill="#191927"/>
+<circle cx="40" cy="74" r="3.1" fill="#191927"/>
+<circle cx="88" cy="74" r="3.1" fill="#191927"/>
+<circle cx="100" cy="79" r="3.1" fill="#191927"/>
+</g>
+<path fill="#191927" d="M48 52Q48 47 55 47H73Q80 47 80 52C80 59 70 66 64 66S48 59 48 52Z"/>
+</g>
+</g>
+</g>
+<g transform="translate(385 243) scale(1.35)"><g fill="#fff5dc" fill-rule="evenodd">
+<path transform="translate(0 0)" d="M0-3V-138Q0-141 3-141H31Q34-141 34-138V-88 C41-97 51-103 66-103C90-103 101-88 101-63V-3Q101 0 98 0 H70Q67 0 67-3V-57C67-69 62-75 52-75C41-75 34-67 34-53 V-3Q34 0 31 0H3Q0 0 0-3Z"/>
+<path transform="translate(111 0)" d="M55 3C22 3 0-17 0-50C0-82 22-103 54-103 C89-103 106-80 106-49V-42Q106-39 103-39H34 C36-27 44-21 57-21Q71-21 82-30Q84-32 86-30L100-15 Q102-13 100-11Q84 3 55 3Z M34-59H74C72-72 65-78 54-78Q38-78 34-59Z"/>
+<path transform="translate(227 0)" d="M35 3C14 3 0-9 0-28S14-59 45-59H67V-61 C67-72 60-77 47-77Q33-77 18-69Q15-67 14-70L6-88 Q5-90 8-92Q27-103 53-103C86-103 100-89 100-60V-3 Q100 0 97 0H72Q69 0 69-3V-12Q58 3 35 3Z M46-19C58-19 67-27 67-38V-41H50Q32-41 32-29Q32-19 46-19Z"/>
+<path transform="translate(327 0)" d="M38-3L1-96Q-1-100 4-100H34Q37-100 38-97L57-38 L76-97Q77-100 80-100H109Q113-100 111-96L74-3 Q73 0 70 0H42Q39 0 38-3Z"/>
+<path transform="translate(445 0)" d="M39-2L1-96Q-1-100 4-100H34Q37-100 38-97L57-38 L76-97Q77-100 80-100H109Q113-100 111-96L72 4 C62 31 46 44 19 43Q7 43 0 40C-6 37-6 32-1 29 C13 20 32 20 39 2Q40 0 39-2Z"/>
+</g></g>
+</svg>
