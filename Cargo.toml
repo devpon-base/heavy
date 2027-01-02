@@ -1,6 +1,6 @@
 [package]
 name = "heavy"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.85"
 description = "Run test suites and builds in a few machine-wide slots, so many agents can share one machine"
