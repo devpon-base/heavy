@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
-use crate::model::{HolderText, ResourceName, SlotIndex};
+use crate::model::{Demand, GroupKey, HolderText, ResourceName, SlotIndex};
 use crate::policy::usage::{Span, WINDOW_SECONDS};
 use crate::sys;
 
@@ -15,6 +15,11 @@ use crate::sys;
 const USAGE_LOG_BYTES: u64 = 1 << 19;
 /// How far back any look goes: about ten days of a busy machine.
 const HISTORY_LOG_BYTES: u64 = 16 << 20;
+/// Ten runs hold the largest one often enough: one run in twelve goes over a forecast of 1.25 times that.
+const RUNS_TO_FORECAST_BY: usize = 10;
+const FORECAST_FACTOR: f64 = 1.25;
+const LEAST_FORECAST_MIB: f64 = 128.0;
+const LEAST_FORECAST_CENTICORES: f64 = 25.0;
 const NAME_BYTES: usize = 32;
 pub const VERSION: u64 = 1;
 
@@ -26,6 +31,8 @@ pub struct Row<'a> {
     pub job: &'a str,
     pub program: &'a str,
     pub key: &'a str,
+    /// Empty when the working directory cannot be read.
+    pub group: &'a str,
     pub directory: &'a str,
     pub started: f64,
     pub waited: f64,
@@ -39,7 +46,10 @@ pub struct Row<'a> {
     pub free_percent: (Option<f64>, Option<f64>),
     pub resources: Vec<&'a str>,
     pub cpu_seconds: f64,
+    /// The largest single process, as the kernel counts it.
     pub peak_rss_mb: f64,
+    /// The most memory all processes of the job were seen to use together.
+    pub peak_tree_mb: f64,
     pub held_seconds: f64,
     pub turn: &'a str,
     /// For a job in an extra slot: how many extra jobs ran when it started, itself included.
@@ -85,6 +95,8 @@ impl Row<'_> {
         put("prog", json!(cut_name(self.program)));
         put("cpu", json!(tenths(self.cpu_seconds)));
         put("rss", json!(self.peak_rss_mb.round() as i64));
+        put("group", json!(self.group));
+        put("peak", json!(self.peak_tree_mb.round() as i64));
         put("turn", json!(self.turn));
         put("v", json!(VERSION));
         if !self.resources.is_empty() {
@@ -191,13 +203,50 @@ pub struct PastRun {
 
 /// The newest `count` runs of the command `key`, newest first. A row that is not complete is no run.
 pub fn past_runs(path: &Path, key: &str, count: usize) -> Vec<PastRun> {
-    let text = tail(path, HISTORY_LOG_BYTES).unwrap_or_default();
-    let has_key = |line: &&[u8]| !key.is_empty() && line.windows(key.len()).any(|window| window == key.as_bytes());
-    let run = |line: &[u8]| {
-        let row: Value = serde_json::from_slice(line).ok().filter(|row: &Value| row["key"] == key)?;
+    let run = |row: &Value| {
         Some(PastRun { exit: row["exit"].as_i64()?, cut: row["cut"].as_bool()?, ran: row["ran"].as_f64()? })
     };
-    text.split(|byte| *byte == b'\n').rev().filter(has_key).filter_map(run).take(count).collect()
+    newest_rows(path, "key", key, count, run)
+}
+
+/// What the next run of the group is expected to take, from its last ten. `None` until one of them ended well.
+pub fn forecast(path: &Path, group: GroupKey) -> Option<Demand> {
+    let runs = newest_rows(path, "group", &group.to_string(), RUNS_TO_FORECAST_BY, |row| {
+        let (peak, ran) = (row["peak"].as_f64()?, row["ran"].as_f64()?);
+        let ended_well = row["exit"].as_i64()? == 0 && !row["cut"].as_bool()?;
+        Some((peak, (ran > 0.0).then(|| row["cpu"].as_f64().unwrap_or(0.0) / ran), ended_well))
+    });
+    if !runs.iter().any(|(_, _, ended_well)| *ended_well) {
+        return None;
+    }
+    let peak = runs.iter().map(|(peak, _, _)| *peak).fold(0.0, f64::max);
+    let mut cores: Vec<f64> = runs.iter().filter_map(|(_, cores, _)| *cores).collect();
+    cores.sort_by(f64::total_cmp);
+    let cores = if cores.is_empty() { 1.0 } else { median(&cores) };
+    Some(Demand {
+        memory_mib: (peak * FORECAST_FACTOR).ceil().max(LEAST_FORECAST_MIB) as u32,
+        centicores: (cores * 100.0).ceil().max(LEAST_FORECAST_CENTICORES) as u32,
+        group: Some(group),
+    })
+}
+
+/// The newest `count` complete rows whose `field` is `value`, newest first, as far as `read` accepts them.
+fn newest_rows<T>(path: &Path, field: &str, value: &str, count: usize, read: impl Fn(&Value) -> Option<T>) -> Vec<T> {
+    if value.is_empty() {
+        return Vec::new();
+    }
+    let text = tail(path, HISTORY_LOG_BYTES).unwrap_or_default();
+    let text = String::from_utf8_lossy(&text);
+    let row = |line: &str| serde_json::from_str::<Value>(line).ok().filter(|row| row[field] == value);
+    let mut end = text.len();
+    let lines = std::iter::from_fn(|| {
+        let at = text[..end].rfind(value)?;
+        let start = text[..at].rfind('\n').map_or(0, |newline| newline + 1);
+        let stop = text[at..].find('\n').map_or(text.len(), |newline| at + newline);
+        end = start;
+        Some(&text[start..stop])
+    });
+    lines.filter_map(row).filter_map(|row| read(&row)).take(count).collect()
 }
 
 fn median(sorted: &[f64]) -> f64 {
@@ -381,6 +430,33 @@ mod tests {
              lost: 1 jobs whose heavy was killed before it could log them\n"
         );
         assert_eq!(report(&text, 101.0), "no jobs logged\n");
+    }
+
+    #[test]
+    fn a_forecast_is_the_largest_of_the_last_ten_runs_once_one_ended_well() {
+        let directory = std::env::temp_dir().join(format!("heavy-forecast-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("log.jsonl");
+        let (group, other) = (GroupKey(0xabcd), GroupKey(0xabce));
+        let add = |group: GroupKey, peak: f64, cpu_seconds: f64, exit: i32| {
+            let group = group.to_string();
+            let row = Row { group: &group, peak_tree_mb: peak, cpu_seconds, ran: 10.0, exit, ..Row::default() };
+            append(&path, &row.encode(0.0)).unwrap();
+        };
+        let forecast_now = || forecast(&path, group).map(|demand| (demand.memory_mib, demand.centicores));
+        assert_eq!(forecast_now(), None);
+        add(group, 800.0, 15.0, 1);
+        assert_eq!(forecast_now(), None, "a run that failed can have stopped early");
+        add(group, 200.0, 5.0, 0);
+        add(other, 4000.0, 90.0, 0);
+        assert_eq!(
+            forecast_now(),
+            Some((1000, 100)),
+            "800 MiB and a quarter more, and the median of 0.5 and 1.5 cores"
+        );
+        (0..10).for_each(|_| add(group, 40.0, 0.1, 0));
+        assert_eq!(forecast_now(), Some((128, 25)), "the large one is too long ago, and no job counts as nothing");
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 
     #[test]

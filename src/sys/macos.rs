@@ -2,7 +2,7 @@
 
 use std::sync::OnceLock;
 
-use super::{Counters, Process};
+use super::{Counters, Pressure, Process};
 use crate::model::Pid;
 
 /// `ru_maxrss` is in bytes here.
@@ -12,6 +12,11 @@ pub const MAXRSS_UNITS_PER_MB: f64 = 1_048_576.0;
 const PROC_PIDT_SHORTBSDINFO: i32 = 13;
 const SSTOP: u32 = 4;
 const HOST_CPU_LOAD_INFO: i32 = 3;
+const PROCESSOR_CPU_LOAD_INFO: i32 = 2;
+const RUSAGE_INFO_V0: i32 = 0;
+/// Where `ri_phys_footprint`, 64 bits wide, sits in `struct rusage_info_v0`, in 64-bit words.
+const FOOTPRINT_WORD: usize = 9;
+const PRESSURE_CRITICAL: u64 = 4;
 const HOST_VM_INFO64: i32 = 4;
 const HOST_VM_INFO64_COUNT: u32 = 38;
 /// Where `swapins`, a 64-bit count of pages, starts in `struct vm_statistics64`, in 32-bit words.
@@ -22,6 +27,8 @@ unsafe extern "C" {
     fn proc_listallpids(buffer: *mut libc::c_void, size: i32) -> i32;
     fn mach_host_self() -> u32;
     fn host_statistics(host: u32, flavor: i32, info: *mut u32, count: *mut u32) -> i32;
+    fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut u64) -> i32;
+    fn host_processor_info(host: u32, flavor: i32, cores: *mut u32, info: *mut *mut u32, count: *mut u32) -> i32;
     fn host_statistics64(host: u32, flavor: i32, info: *mut u32, count: *mut u32) -> i32;
 }
 
@@ -94,5 +101,61 @@ pub fn counters() -> Option<Counters> {
         idle_ticks: u64::from(ticks[2]),
         all_ticks: ticks.iter().map(|ticks| u64::from(*ticks)).sum(),
         swap_in_bytes: swap_ins * page_bytes,
+    })
+}
+
+/// Memory that `pid` uses, compressed or swapped out parts included, as Activity Monitor shows it.
+pub fn footprint(pid: Pid) -> Option<u64> {
+    let mut usage = [0u64; 32];
+    // SAFETY: the buffer is larger than `struct rusage_info_v0`.
+    (unsafe { proc_pid_rusage(pid as i32, RUSAGE_INFO_V0, usage.as_mut_ptr()) } == 0).then(|| usage[FOOTPRINT_WORD])
+}
+
+fn sysctl(name: &std::ffi::CStr) -> Option<u64> {
+    let mut value = 0u64;
+    let mut size = size_of_val(&value);
+    // SAFETY: the kernel writes at most `size` bytes. A 32-bit value fills the low half on these machines.
+    let result =
+        unsafe { libc::sysctlbyname(name.as_ptr(), (&raw mut value).cast(), &mut size, std::ptr::null_mut(), 0) };
+    (result == 0).then_some(value)
+}
+
+/// Idle ticks summed over the cores. `host_statistics` gives the same sum up to a second late.
+fn idle_ticks() -> Option<u64> {
+    let (mut cores, mut info, mut count) = (0u32, std::ptr::null_mut::<u32>(), 0u32);
+    // SAFETY: on success the kernel maps `count` words at `info`, which are read and given back once.
+    unsafe {
+        if host_processor_info(host(), PROCESSOR_CPU_LOAD_INFO, &mut cores, &mut info, &mut count) != 0 {
+            return None;
+        }
+        let idle = std::slice::from_raw_parts(info, count as usize).chunks(4).map(|ticks| u64::from(ticks[2])).sum();
+        #[allow(deprecated, reason = "the replacement is another crate for one port name")]
+        libc::vm_deallocate(libc::mach_task_self(), info as usize, count as usize * size_of::<u32>());
+        Some(idle)
+    }
+}
+
+pub fn pressure() -> Option<Pressure> {
+    // Pages that a job can get without anything being compressed or written out.
+    let pages: u64 = [
+        sysctl(c"vm.page_free_count")?,
+        sysctl(c"vm.page_speculative_count").unwrap_or(0),
+        sysctl(c"vm.page_purgeable_count").unwrap_or(0),
+        sysctl(c"vm.page_pageable_external_count").unwrap_or(0),
+    ]
+    .iter()
+    .sum();
+    // SAFETY: `sysconf` takes a plain number.
+    let (page_bytes, ticks_per_second) =
+        unsafe { (libc::sysconf(libc::_SC_PAGESIZE) as u64, libc::sysconf(libc::_SC_CLK_TCK) as f64) };
+    Some(Pressure {
+        memory_bytes: sysctl(c"hw.memsize")?,
+        headroom_bytes: pages * page_bytes,
+        cores: f64::from(super::cores()),
+        idle_core_seconds: idle_ticks()? as f64 / ticks_per_second,
+        quota_used: None,
+        swap_in_bytes: counters()?.swap_in_bytes,
+        stalled_seconds: 0.0,
+        is_critical: sysctl(c"kern.memorystatus_vm_pressure_level").is_some_and(|level| level >= PRESSURE_CRITICAL),
     })
 }

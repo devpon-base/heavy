@@ -32,6 +32,17 @@ fn the_log_names_a_command_without_giving_an_argument_away() {
 }
 
 #[test]
+fn the_log_has_the_memory_of_all_processes_of_a_job_together() {
+    let limiter = Limiter::new(2);
+    // `tail` keeps the line it cannot find the end of, until the reader behind it takes it.
+    let holds_40_mb = "head -c 40000000 /dev/zero | tr '\\0' x | tail -n 1 | (sleep 1.5; cat > /dev/null)";
+    limiter.sh(&format!("{holds_40_mb} & {holds_40_mb} & {holds_40_mb} & wait")).expect_exit(0);
+    let [[rss, peak]] = &limiter.log(["rss", "peak"])[..] else { panic!("one job is logged") };
+    let (rss, peak) = (rss.parse::<f64>().unwrap(), peak.parse::<f64>().unwrap());
+    assert!(peak > 110.0 && peak > 1.5 * rss, "the largest process used {rss} MB, and all of them {peak} MB");
+}
+
+#[test]
 fn the_log_says_how_many_jobs_ran_beside_each() {
     let limiter = Limiter::new(1).with_headroom();
     let mut holder = limiter.hold();

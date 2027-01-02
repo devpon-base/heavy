@@ -127,6 +127,7 @@ impl Store {
                 SlotState::Busy {
                     job: text.as_ref().map(|text| JobId { slot, pid: text.pid, start: text.start }),
                     dir: text.as_ref().and_then(HolderText::directory).map(|name| DirKey::of(name.as_bytes())),
+                    demand: text.as_ref().and_then(|text| text.demand),
                 }
             }
         }

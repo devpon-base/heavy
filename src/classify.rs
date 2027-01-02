@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 
 use crate::config::Config;
-use crate::model::{CommandKey, ResourceName};
+use crate::model::{CommandKey, GroupKey, ResourceName};
 
 /// The file system, as far as this module looks at it. Tests pass a map.
 pub trait Files {
@@ -246,6 +246,16 @@ pub fn command_key(directory: &Path, argv: &[OsString], files: &dyn Files) -> Co
     CommandKey([digest[0], digest[1], digest[2], digest[3]])
 }
 
+/// What tells the runs of one program in one directory of a repository from all others.
+pub fn group_key(directory: &Path, program: &str, files: &dyn Files) -> GroupKey {
+    let directory = directory.as_os_str().as_bytes();
+    let place = match checkout_of(directory, files) {
+        Some(checkout) => join(&checkout.repository, &relative(directory, &checkout.root)),
+        None => directory.to_vec(),
+    };
+    GroupKey(crc32fast::hash(&[place.as_slice(), program.as_bytes()].join(&0)))
+}
+
 /// Whether a stopped run of this command can start again: a configured check, with no database in reach.
 pub fn is_restartable<'a>(
     argv: &[OsString],
@@ -459,6 +469,16 @@ mod tests {
         assert_ne!(key("/r/one", "go vet ./..."), key("/r/other", "go vet ./..."));
         assert_ne!(key("/r/one", "go vet ./..."), key("/r/one", "go vet ./a"));
         assert_ne!(key("/worktrees/app/two", "go vet"), key("/worktrees/web/two", "go vet"));
+    }
+
+    #[test]
+    fn a_program_has_one_group_per_directory_of_a_repository_whatever_its_arguments() {
+        let files = worktrees();
+        let group = |directory: &str, program: &str| group_key(Path::new(directory), program, &files);
+        assert_eq!(group("/r/one/svc", "go"), group("/r/two/svc", "go"));
+        assert_ne!(group("/r/one/svc", "go"), group("/r/one/web", "go"));
+        assert_ne!(group("/r/one/svc", "go"), group("/r/one/svc", "cargo"));
+        assert_ne!(group("/r/one/svc", "go"), group("/r/other/svc", "go"));
     }
 
     #[test]

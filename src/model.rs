@@ -48,6 +48,55 @@ impl fmt::Display for CommandKey {
     }
 }
 
+/// Tells the runs of one program in one directory of a repository from all others, the same in every worktree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GroupKey(pub u32);
+
+impl fmt::Display for GroupKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:08x}", self.0)
+    }
+}
+
+/// What a job is expected to take of the machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Demand {
+    pub memory_mib: u32,
+    /// Hundredths of a core.
+    pub centicores: u32,
+    /// `None` when no run is known, so nothing can be told from copies of it.
+    pub group: Option<GroupKey>,
+}
+
+impl Demand {
+    /// ```
+    /// use heavy::model::{Demand, GroupKey};
+    /// let demand = Demand { memory_mib: 640, centicores: 150, group: Some(GroupKey(7)) };
+    /// assert_eq!(demand.to_string(), "needs 640 150 00000007");
+    /// assert_eq!(Demand::parse(&demand.to_string()), Some(demand));
+    /// ```
+    pub fn parse(line: &str) -> Option<Self> {
+        let mut words = line.strip_prefix("needs ")?.split(' ');
+        let memory_mib = words.next()?.parse().ok()?;
+        let centicores = words.next()?.parse().ok()?;
+        let group = match words.next()? {
+            "-" => None,
+            group => Some(GroupKey(u32::from_str_radix(group, 16).ok()?)),
+        };
+        Some(Self { memory_mib, centicores, group })
+    }
+}
+
+impl fmt::Display for Demand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "needs {} {} ", self.memory_mib, self.centicores)?;
+        match self.group {
+            Some(group) => group.fmt(f),
+            None => f.write_str("-"),
+        }
+    }
+}
+
 /// A named thing only one job may use at a time, such as one licensed editor or one simulator.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ResourceName(String);
@@ -211,6 +260,7 @@ pub struct HolderText {
     pub start: Option<StartId>,
     /// The first line, as `--status` and the waiting message show it.
     pub line: String,
+    pub demand: Option<Demand>,
 }
 
 impl HolderText {
@@ -218,17 +268,30 @@ impl HolderText {
 
     /// ```
     /// use heavy::model::HolderText;
-    /// let text = HolderText::format(7, "10:00:00", "app", "go test ./...", 1_700_000_000_000_000_000);
+    /// let text = HolderText::format(7, "10:00:00", "app", "go test ./...", 1_700_000_000_000_000_000, None);
     /// let read = HolderText::parse(text.as_bytes()).unwrap();
     /// assert_eq!((read.pid, read.directory()), (7, Some("app")));
     /// ```
-    pub fn format(pid: Pid, clock: &str, directory: &str, command: &str, start_ns: u64) -> String {
+    pub fn format(
+        pid: Pid,
+        clock: &str,
+        directory: &str,
+        command: &str,
+        start_ns: u64,
+        demand: Option<Demand>,
+    ) -> String {
         let mut end = command.len().min(Self::COMMAND_BYTES);
         while !command.is_char_boundary(end) {
             end -= 1;
         }
         let one_line = |text: &str| text.replace('\n', " ");
-        format!("pid {pid} since {clock} in {}: {}\n{start_ns}\n", one_line(directory), one_line(&command[..end]))
+        // Older versions read the first line and the last one.
+        let demand = demand.map_or(String::new(), |demand| format!("{demand}\n"));
+        format!(
+            "pid {pid} since {clock} in {}: {}\n{demand}{start_ns}\n",
+            one_line(directory),
+            one_line(&command[..end])
+        )
     }
 
     /// `None` for an empty file and for text that names no pid. An older version wrote no start time.
@@ -244,7 +307,8 @@ impl HolderText {
         let start = (text.contains('\n') && !last.is_empty() && last.bytes().all(|b| b.is_ascii_digit()))
             .then(|| last.parse().ok().map(StartId))
             .flatten();
-        Some(Self { pid, start, line: text.lines().next().unwrap_or("").to_owned() })
+        let demand = text.lines().nth(1).and_then(Demand::parse);
+        Some(Self { pid, start, line: text.lines().next().unwrap_or("").to_owned(), demand })
     }
 
     /// The directory the job runs in, when the writer named one.
@@ -450,7 +514,7 @@ mod tests {
     #[test]
     fn holder_text_keeps_one_line_and_cuts_a_long_command_at_a_character() {
         let command = format!("{}é tail", "x".repeat(119));
-        let text = HolderText::format(1, "10:00:00", "a\nb", &command, 42);
+        let text = HolderText::format(1, "10:00:00", "a\nb", &command, 42, None);
         assert_eq!(text, format!("pid 1 since 10:00:00 in a b: {}\n42\n", "x".repeat(119)));
         let read = HolderText::parse(text.as_bytes()).unwrap();
         assert_eq!((read.start, read.program()), (Some(StartId(42)), Some("x".repeat(119).as_str())));

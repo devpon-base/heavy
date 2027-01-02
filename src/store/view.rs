@@ -1,19 +1,25 @@
 //! Builds the `View` of one look, reading no more of the directory than the waiter's next decision needs.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::{Depth, LockState, Store};
 use crate::config::Policy;
 use crate::journal::UsageLog;
-use crate::model::{Lane, QueueId, ResourceName, SlotIndex, SlotNeed};
+use crate::model::{Lane, Pid, QueueId, ResourceName, SlotIndex, SlotNeed};
 use crate::policy::gate;
+use crate::policy::room::{self, Room};
 use crate::policy::usage::{Span, seconds_per_directory};
 use crate::policy::{Machine, QueueView, ResourceView, SlotState, View, Waiter};
 use crate::sys;
 
 /// Tick counters are coarse, so a rate is measured over at least this long.
 const SHORTEST_RATE_TIME: Duration = Duration::from_secs(1);
+/// What the room rule measures over: a newcomer gets its first rates soon, and later ones are steadier.
+const FIRST_RATE_TIME: Duration = Duration::from_millis(100);
+const HALF_RATE_TIME: Duration = Duration::from_millis(500);
+/// Looking at every process costs more than the rest of a look.
+const FOOTPRINTS_LAST: Duration = Duration::from_millis(250);
 
 pub struct Observer<'a> {
     store: &'a Store,
@@ -24,6 +30,9 @@ pub struct Observer<'a> {
     pub denied: BTreeSet<SlotIndex>,
     /// `None` for a process that no rule asks a rate of.
     rates: Option<Rates>,
+    meter: Meter,
+    /// The memory of each running job by the pid of its `heavy`, and when it was read.
+    footprints: Option<(Instant, HashMap<Pid, u64>)>,
     /// A start time of an extra job that is after now, and when this process first saw it.
     moved_start: Option<(f64, f64)>,
 }
@@ -61,6 +70,43 @@ impl Rates {
     }
 }
 
+/// Readings for the room rule. The older of two kept ones is what the next is compared to, so the time between them
+/// stays from half a second to a second once a waiter is that old.
+#[derive(Default)]
+struct Meter {
+    older: Option<(Instant, sys::Pressure)>,
+    newer: Option<(Instant, sys::Pressure)>,
+    short_at: Option<Instant>,
+}
+
+impl Meter {
+    fn read(&mut self) -> Option<(sys::Pressure, Option<room::Rates>)> {
+        let (now, pressure) = (Instant::now(), sys::pressure()?);
+        let since = |at: Instant| now.duration_since(at);
+        let rates = self.older.filter(|(at, _)| since(*at) >= FIRST_RATE_TIME).map(|(at, before)| {
+            let seconds = since(at).as_secs_f64();
+            let idle = (pressure.idle_core_seconds - before.idle_core_seconds) / seconds;
+            let quota_left = pressure
+                .quota_used
+                .zip(before.quota_used)
+                .map_or(f64::INFINITY, |(now, before)| now.0 - (now.1 - before.1) / seconds);
+            room::Rates {
+                idle_cores: idle.min(quota_left).min(pressure.cores),
+                swap_in_bytes: pressure.swap_in_bytes.saturating_sub(before.swap_in_bytes) as f64 / seconds,
+                stalled_share: (pressure.stalled_seconds - before.stalled_seconds) / seconds,
+            }
+        });
+        if pressure.is_critical || rates.is_some_and(|rates| rates.show_short_memory()) {
+            self.short_at = Some(now);
+        }
+        if self.newer.is_none_or(|(at, _)| since(at) >= HALF_RATE_TIME) {
+            self.older = self.newer.or(Some((now, pressure)));
+            self.newer = Some((now, pressure));
+        }
+        Some((pressure, rates))
+    }
+}
+
 pub fn epoch_seconds() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |since| since.as_secs_f64())
 }
@@ -73,7 +119,9 @@ impl<'a> Observer<'a> {
             started: Instant::now(),
             log: UsageLog::new(store.log_path()),
             denied: BTreeSet::new(),
-            rates: measures_rates.then(Rates::default),
+            rates: (measures_rates && !policy.by_room).then(Rates::default),
+            meter: Meter::default(),
+            footprints: None,
             moved_start: None,
         }
     }
@@ -98,6 +146,9 @@ impl<'a> Observer<'a> {
     /// when a turn is decided: with a hundred waiters, checking each ticket at each look would cost more than all else.
     pub fn view(&mut self, me: &Waiter) -> View {
         let mut view = self.machine_view();
+        if self.policy.by_room && me.slot != SlotNeed::Shared {
+            view.room = self.room(me, &view.slots);
+        }
         let layout = self.store.layout;
         let depths = match me.slot {
             SlotNeed::Shared => None,
@@ -119,6 +170,28 @@ impl<'a> Observer<'a> {
         self.add_queues(&mut view, depths, matches!(me.slot, SlotNeed::OwnOrLoan(_)));
         view.resources = self.resources(&me.wait_for, Depth::Head);
         view
+    }
+
+    fn room(&mut self, me: &Waiter, slots: &[SlotState]) -> Option<Room> {
+        let (pressure, rates) = self.meter.read()?;
+        let holder = |slot: &SlotState| match slot {
+            SlotState::Busy { job: Some(job), .. } => Some(job.pid),
+            _ => None,
+        };
+        // Without rates no extra slot opens, so the walk would be for nothing.
+        if rates.is_some() && self.footprints.as_ref().is_none_or(|(at, _)| at.elapsed() >= FOOTPRINTS_LAST) {
+            let holders: Vec<Pid> = slots.iter().filter_map(holder).collect();
+            self.footprints = Some((Instant::now(), sys::tree_footprints(&holders)));
+        }
+        let footprint = |slot| Some(*self.footprints.as_ref()?.1.get(&holder(slot)?)?);
+        Some(Room {
+            mine: me.demand,
+            memory_bytes: pressure.memory_bytes,
+            headroom_bytes: pressure.headroom_bytes,
+            rates,
+            calm_seconds: self.meter.short_at.map(|at| at.elapsed().as_secs_f64()),
+            footprints: slots.iter().map(|slot| footprint(slot).unwrap_or(0)).collect(),
+        })
     }
 
     /// One look at everything, as `--status` shows it.
@@ -173,6 +246,7 @@ impl<'a> Observer<'a> {
             resources: BTreeMap::new(),
             usage: None,
             machine,
+            room: None,
             last_extra_start,
         }
     }
@@ -191,7 +265,7 @@ impl<'a> Observer<'a> {
         let now_epoch = view.now_epoch;
         view.usage = (directories.len() > 1).then(|| {
             let running = layout.normal().filter_map(|slot| match view.slots.get(usize::from(slot.0))? {
-                SlotState::Busy { job: Some(job), dir: Some(dir) } => {
+                SlotState::Busy { job: Some(job), dir: Some(dir), .. } => {
                     Some(Span { start: job.start?.0 as f64 / 1e9, end: now_epoch, dir: *dir, slot: i64::from(slot.0) })
                 }
                 _ => None,

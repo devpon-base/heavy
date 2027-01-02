@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::config::Policy;
 use crate::message::say;
-use crate::model::{DirKey, JobId, Lane, QueueId, ResourceName, SlotIndex, SlotNeed, TicketName};
+use crate::model::{Demand, DirKey, JobId, Lane, QueueId, ResourceName, SlotIndex, SlotNeed, TicketName};
 use crate::policy::{
     Decision, Machine, QueueView, ResourceView, SlotState, TicketStep, Turn, View, Waiter, decide, gate, pause_behind,
 };
@@ -27,6 +27,9 @@ pub struct Grant {
     pub lender: Option<JobId>,
     /// For an extra slot, how many extra jobs ran when this one started, itself included.
     pub rank: Option<usize>,
+    /// The lock that lets one extra job start at a time. Whoever names the job in its slot drops this after, so
+    /// the next one to start counts this job's demand.
+    pub starting: Option<File>,
 }
 
 /// Every lock a job runs under. Dropping it clears each file's text, then closes it, which frees the lock.
@@ -62,6 +65,7 @@ pub struct Want<'a> {
     pub may_wait_for_resources: bool,
     pub directory: DirKey,
     pub tree_hidden: bool,
+    pub demand: Demand,
 }
 
 pub fn now_ns() -> u64 {
@@ -80,6 +84,7 @@ pub fn acquire(store: &Store, policy: &Policy, want: &Want) -> io::Result<Acquir
         resource_ticket: None,
         lane_ticket: None,
         seen: Default::default(),
+        demand: want.demand,
     };
     // One arrival time in every line, so all lines order two waiters the same way. Kept until the job may run.
     let mut resource_tickets = Vec::new();
@@ -233,7 +238,10 @@ fn take(
     }
     if let Some((lender, lock)) = loan_of.and_then(|lender| Some((lender, store.borrow(lender)?))) {
         return Ok(Some((
-            Held { grant: Some(Grant { slot: lender.slot, lock, lender: Some(lender), rank: None }), resources },
+            Held {
+                grant: Some(Grant { slot: lender.slot, lock, lender: Some(lender), rank: None, starting: None }),
+                resources,
+            },
             Turn::Loan,
         )));
     }
@@ -242,12 +250,12 @@ fn take(
         let taken = if store.layout.extra().any(|extra| extra == *slot) {
             take_extra(store, policy, me, observer, *slot)
         } else {
-            store.take(&store.slot_path(*slot)).map(|lock| lock.map(|lock| (lock, None)))
+            let grant = |lock| Grant { slot: *slot, lock, lender: None, rank: None, starting: None };
+            store.take(&store.slot_path(*slot)).map(|lock| lock.map(grant))
         };
         match taken {
-            Ok(Some((lock, rank))) => {
+            Ok(Some(grant)) => {
                 store.renew_loan(*slot);
-                let grant = Grant { slot: *slot, lock, lender: None, rank };
                 return Ok(Some((Held { grant: Some(grant), resources }, turn)));
             }
             Ok(None) => {}
@@ -295,7 +303,7 @@ fn take_extra(
     me: &Waiter,
     observer: &mut Observer,
     slot: SlotIndex,
-) -> io::Result<Option<(File, Option<usize>)>> {
+) -> io::Result<Option<Grant>> {
     // Its holder is between two lines of this function, so a waiter that finds it taken looks again soon.
     let Some(extras) = store.take(&store.extras_path())? else {
         return Ok(None);
@@ -308,7 +316,8 @@ fn take_extra(
         return Ok(None);
     };
     write_extra_start(&extras, now_ns());
-    Ok(Some((lock, Some(gate::next_rank(&view, policy)))))
+    let rank = Some(gate::next_rank(&view, policy));
+    Ok(Some(Grant { slot, lock, lender: None, rank, starting: Some(extras) }))
 }
 
 fn resources_are_free(view: &View) -> bool {

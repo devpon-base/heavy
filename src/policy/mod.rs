@@ -3,10 +3,11 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Duration;
 
-use crate::model::{DirKey, JobId, Lane, Pid, ResourceName, SlotIndex, SlotNeed, TicketName};
+use crate::model::{Demand, DirKey, JobId, Lane, Pid, ResourceName, SlotIndex, SlotNeed, TicketName};
 
 mod decide;
 pub mod gate;
+pub mod room;
 pub mod turn;
 pub mod usage;
 
@@ -28,6 +29,8 @@ pub struct View {
     /// Seconds of normal slot per directory in the last hour. `None` when the log cannot be read.
     pub usage: Option<HashMap<DirKey, f64>>,
     pub machine: Machine,
+    /// What the room for this waiter's job goes by. `None` when the machine cannot be read, or nobody asked.
+    pub room: Option<room::Room>,
     /// When the last job in an extra slot started, in seconds since the epoch and never after `now_epoch`.
     pub last_extra_start: Option<f64>,
 }
@@ -39,6 +42,8 @@ pub enum SlotState {
     Busy {
         job: Option<JobId>,
         dir: Option<DirKey>,
+        /// `None` for a holder of an older version.
+        demand: Option<Demand>,
     },
     /// A sandbox denies the lock file, so this waiter can never take the slot.
     Denied,
@@ -116,6 +121,7 @@ pub struct Waiter {
     pub resource_ticket: Option<TicketName>,
     pub lane_ticket: Option<TicketName>,
     pub seen: BTreeMap<SlotIndex, Seen>,
+    pub demand: Demand,
 }
 
 #[derive(Clone, Debug, PartialEq)]

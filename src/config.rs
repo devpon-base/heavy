@@ -83,6 +83,9 @@ pub struct Policy {
     /// One entry per extra slot. The rank of a start is one more than the extras in use, whatever their
     /// index, so the entries can ask for more room as more extras run.
     pub ranks: Vec<Rank>,
+    /// Whether an extra slot opens by what the jobs need and the machine has left, and not by `ranks`: so it is until the
+    /// user sets a limit of a rank, the settle time or the ramp.
+    pub by_room: bool,
     /// The least time between a start at rank 2 or higher and the last start of any extra: the readings
     /// need that long to show what the last start costs.
     pub settle_seconds: f64,
@@ -96,9 +99,9 @@ pub struct Policy {
 }
 
 impl Policy {
-    /// Whether a rank has a limit on a rate, which a waiter measures between two of its looks.
+    /// Whether a rule has a limit on a rate, which a waiter measures between two of its looks.
     pub fn asks_for_rates(&self) -> bool {
-        self.ranks.iter().any(|rank| rank.min_idle_share > 0.0 || rank.max_swap_in_bytes.is_finite())
+        self.by_room || self.ranks.iter().any(|rank| rank.min_idle_share > 0.0 || rank.max_swap_in_bytes.is_finite())
     }
 }
 
@@ -168,11 +171,18 @@ const DEFAULT_RANKS: [FileRank; 4] = [
     FileRank { load_per_core: 1.0, min_free_percent: 55.0, min_idle_share: 0.39, max_swap_in_kib: SWAP_IN_KIB },
 ];
 
+#[derive(Default)]
+struct FileRanks {
+    ranks: Vec<FileRank>,
+    /// Whether the file gives the limits too, and not only how many there are.
+    are_own: bool,
+}
+
 /// What the file may set. Every field is optional.
 #[derive(Default)]
 struct FileValues {
     slots: Option<u16>,
-    extra: Option<Vec<FileRank>>,
+    extra: Option<FileRanks>,
     settle_seconds: Option<f64>,
     ramp_seconds: Option<f64>,
     ramp_cores: Option<f64>,
@@ -264,8 +274,12 @@ pub fn load(file: Option<&str>, env: impl Fn(&str) -> Option<String>, cores: u32
         })
         .collect();
     restartable.extend(values.restartable);
+    let sets_a_limit = values.extra.as_ref().is_some_and(|extra| extra.are_own)
+        || env_max_load.or(env_min_free).or(values.settle_seconds).is_some()
+        || values.ramp_seconds.or(values.ramp_cores).or(values.ramp_memory_percent).is_some();
     let mut ranks: Vec<Rank> = values
         .extra
+        .map(|extra| extra.ranks)
         .unwrap_or_else(|| DEFAULT_RANKS.to_vec())
         .into_iter()
         .map(|rank| Rank {
@@ -285,6 +299,7 @@ pub fn load(file: Option<&str>, env: impl Fn(&str) -> Option<String>, cores: u32
         policy: Policy {
             layout: Layout { slots: env_slots.or(values.slots).unwrap_or(4), extra: ranks.len() as u16 },
             ranks,
+            by_room: !sets_a_limit,
             settle_seconds: values.settle_seconds.unwrap_or(2.0),
             ramp: Ramp {
                 seconds: values.ramp_seconds.unwrap_or(10.0),
@@ -415,7 +430,7 @@ fn parse_file(text: &str) -> (FileValues, Vec<String>) {
 
 /// `extra` is a count, which takes that many ranks from the start of the built-in table, or `[[extra]]`
 /// entries, one per rank, each with its own limits.
-fn parse_ranks(extra: toml::Value, problems: &mut Vec<String>) -> Option<Vec<FileRank>> {
+fn parse_ranks(extra: toml::Value, problems: &mut Vec<String>) -> Option<FileRanks> {
     let entries = match extra {
         toml::Value::Integer(count) => {
             let ranks = usize::try_from(count).ok().and_then(|count| DEFAULT_RANKS.get(..count));
@@ -423,7 +438,7 @@ fn parse_ranks(extra: toml::Value, problems: &mut Vec<String>) -> Option<Vec<Fil
                 let most = DEFAULT_RANKS.len();
                 problems.push(format!("extra must be a whole number from 0 to {most}, or [[extra]] entries"));
             }
-            return ranks.map(<[FileRank]>::to_vec);
+            return ranks.map(|ranks| FileRanks { ranks: ranks.to_vec(), are_own: false });
         }
         toml::Value::Array(entries) if entries.len() <= MAX_EXTRA => entries,
         _ => {
@@ -452,7 +467,7 @@ fn parse_ranks(extra: toml::Value, problems: &mut Vec<String>) -> Option<Vec<Fil
             _ => problems.push(format!("{path}load_per_core and {path}min_free_percent must both be set")),
         }
     }
-    (problems.len() == problems_before).then_some(ranks)
+    (problems.len() == problems_before).then_some(FileRanks { ranks, are_own: true })
 }
 
 fn take_table(table: &mut toml::Table, key: &str, problems: &mut Vec<String>) -> Option<toml::Table> {
@@ -547,7 +562,11 @@ impl Loaded {
         if policy.ranks.is_empty() {
             line("extra", "[]".to_owned(), source("extra"));
         }
-        for (index, rank) in policy.ranks.iter().enumerate() {
+        if policy.by_room && !policy.ranks.is_empty() {
+            line("extra", format!("{}, while the next job fits", policy.ranks.len()), source("extra"));
+        }
+        let limits_apply = !policy.by_room;
+        for (index, rank) in policy.ranks.iter().enumerate().filter(|_| limits_apply) {
             let number = index + 1;
             let from_env = |key: &str| match self.sources.get(format!("extra.{number}.{key}").as_str()) {
                 Some(Source::Env(name)) => format!(" ({name})"),
@@ -563,10 +582,12 @@ impl Loaded {
             }
             line(&format!("extra.{number}"), limits, source("extra"));
         }
-        line("settle_seconds", policy.settle_seconds.to_string(), source("settle_seconds"));
-        line("ramp.seconds", policy.ramp.seconds.to_string(), source("ramp.seconds"));
-        line("ramp.cores", (policy.ramp.idle_share * self.cores).to_string(), source("ramp.cores"));
-        line("ramp.memory_percent", policy.ramp.free_percent.to_string(), source("ramp.memory_percent"));
+        if limits_apply {
+            line("settle_seconds", policy.settle_seconds.to_string(), source("settle_seconds"));
+            line("ramp.seconds", policy.ramp.seconds.to_string(), source("ramp.seconds"));
+            line("ramp.cores", (policy.ramp.idle_share * self.cores).to_string(), source("ramp.cores"));
+            line("ramp.memory_percent", policy.ramp.free_percent.to_string(), source("ramp.memory_percent"));
+        }
         let load_per_core = policy.overload.max_load / self.cores;
         line("overload.load_per_core", load_per_core.to_string(), source("overload.load_per_core"));
         line(
@@ -692,6 +713,19 @@ mod tests {
         {
             assert!(!load(Some(wrong), no_env, 10).file_is_valid, "{wrong}");
         }
+    }
+
+    #[test]
+    fn any_limit_of_the_users_own_turns_the_room_rule_off() {
+        let by_room = |file: &str| load(Some(file), no_env, 10).config.policy.by_room;
+        assert!(by_room("") && by_room("extra = 2") && by_room("slots = 6"));
+        for own in
+            ["[[extra]]\nload_per_core = 1\nmin_free_percent = 40\n", "settle_seconds = 1", "ramp = { cores = 1 }"]
+        {
+            assert!(!by_room(own), "{own}");
+        }
+        let env = |name: &str| (name == "HEAVY_MAX_LOAD").then(|| "0".to_owned());
+        assert!(!load(None, env, 10).config.policy.by_room);
     }
 
     #[test]

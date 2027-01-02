@@ -143,6 +143,7 @@ mod tests {
                 min_idle_share: 0.0,
                 max_swap_in_bytes: f64::INFINITY,
             }],
+            by_room: false,
             settle_seconds: 2.0,
             ramp: Ramp { seconds: 10.0, idle_share: 0.1, free_percent: 2.0 },
             overload: Thresholds { max_load: 16.0, min_free_percent: 10.0 },
@@ -161,7 +162,7 @@ mod tests {
     }
 
     fn busy() -> SlotState {
-        SlotState::Busy { job: None, dir: None }
+        SlotState::Busy { job: None, dir: None, demand: None }
     }
 
     /// Slots as given, both queues empty, a loaded machine: no headroom, no overload.
@@ -174,6 +175,7 @@ mod tests {
             resources: BTreeMap::new(),
             usage: Some(HashMap::new()),
             machine: Machine { load1: Some(10.0), free_percent: Some(50.0), ..Machine::default() },
+            room: None,
             last_extra_start: None,
         }
     }
@@ -187,6 +189,7 @@ mod tests {
             resource_ticket: None,
             lane_ticket: lane_ticket.map(|ticket| ticket.name.clone()),
             seen: BTreeMap::new(),
+            demand: crate::policy::room::unknown(0),
         }
     }
 

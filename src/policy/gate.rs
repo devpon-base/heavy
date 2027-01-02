@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use super::{Machine, Seen, SlotState, View};
+use super::{Machine, Seen, SlotState, View, room};
 use crate::config::{Policy, Rank, Thresholds};
 use crate::model::{JobId, Lane, SlotIndex};
 
@@ -16,7 +16,8 @@ pub fn next_rank(view: &View, policy: &Policy) -> usize {
 
 /// Whether one more extra job may start now.
 ///
-/// The first rank is the one extra slot of the first version of heavy, and only its own limits count. A start
+/// By default that goes by what the jobs need and the machine has left. With limits of the user's own, the first
+/// rank is the one extra slot of the first version of heavy, and only its own limits count. A start
 /// at a higher rank must meet the limits of every rank up to its own, with the jobs that just started counted
 /// as if they used their share already, and must come `settle_seconds` after the last start of an extra.
 pub fn has_room(view: &View, policy: &Policy) -> bool {
@@ -24,6 +25,9 @@ pub fn has_room(view: &View, policy: &Policy) -> bool {
     let Some(ranks) = policy.ranks.get(..rank) else {
         return false;
     };
+    if policy.by_room {
+        return view.room.as_ref().is_some_and(|room| room::fits(view, room));
+    }
     if rank == 1 {
         return meets(view.machine, &ranks[0]);
     }
@@ -145,6 +149,7 @@ mod tests {
                 rank(1.33, 50.0, 0.33, 1_638_400.0),
                 rank(1.0, 55.0, 0.39, 1_638_400.0),
             ],
+            by_room: false,
             settle_seconds: 2.0,
             ramp: Ramp { seconds: 10.0, idle_share: 0.1, free_percent: 2.0 },
             overload: Thresholds { max_load: 40.0, min_free_percent: 10.0 },
@@ -155,7 +160,7 @@ mod tests {
 
     fn started(seconds_ago: f64) -> SlotState {
         let start = StartId(((NOW - seconds_ago) * 1e9) as u64);
-        SlotState::Busy { job: Some(JobId { slot: SlotIndex(0), pid: 1, start: Some(start) }), dir: None }
+        SlotState::Busy { job: Some(JobId { slot: SlotIndex(0), pid: 1, start: Some(start) }), dir: None, demand: None }
     }
 
     /// Both base slots busy for a long time, then `extras` as given, on an idle machine.
@@ -176,6 +181,7 @@ mod tests {
                 idle_share: Some(0.9),
                 swap_in_bytes: Some(0.0),
             },
+            room: None,
             last_extra_start: None,
         }
     }
