@@ -20,7 +20,7 @@ Put `heavy` in front of a test suite or a build. It waits for a free slot on the
 
 ```console
 $ heavy pnpm build
-heavy: all 3 slots busy, waiting (pid 42804 since 11:08:43 in api; pid 42847 since 11:08:43 in web; pid 42952 since 11:08:43 in ios)
+heavy: all 3 slots busy, waiting (pid 42804 since 11:08:43 in api; ...)
 heavy: got slot 1 after 6s
 ```
 
@@ -43,7 +43,7 @@ flowchart LR
   Q -. while the machine has room .-> E[up to 4 extra slots]
 ```
 
-| | |
+| What you get | How |
 | --- | --- |
 | **A few slots for the whole machine** | Four by default, across every project and agent |
 | **More when there is room** | Up to four extra, gated on load, memory, idle cores and swapping |
@@ -102,9 +102,10 @@ normal: 3 waiting, next 01798862924566531000-932e7e53-42989, may use slots 0 1 2
 An agent uses `heavy` when its instructions say so. Add this to your `AGENTS.md` or `CLAUDE.md`:
 
 ```markdown
-Other agents share this machine. Run every test suite, end-to-end run and build through `heavy`, as in
-`heavy go test ./...`. Use `heavy --short` for a run of at most two minutes that is safe to start twice,
-such as one test file or a typecheck. The command may wait for a slot, so start it in the background
+Other agents share this machine. Run every test suite, end-to-end run and
+build through `heavy`, as in `heavy go test ./...`. Use `heavy --short` for a
+run of at most two minutes that is safe to start twice, such as one test file
+or a typecheck. The command may wait for a slot, so start it in the background
 when you have other work. Give each command its own `heavy`.
 ```
 
@@ -117,17 +118,17 @@ when you have other work. Give each command its own `heavy`.
 
 Twelve simulated agents on a virtual machine with 4 CPUs and 6 GiB of memory, `heavy` against no limiter, 98% intervals:
 
-| | Time until all work is done | 95% of the jobs end within |
+| Your jobs together | Time until all work is done | 95% of the jobs end within |
 | --- | ---: | ---: |
-| **Memory short**, 3 workloads | 22% to 53% less in two, no proven difference in one | 60% to 91% less |
-| **Memory short in bursts**, 2 runs | no proven difference, and the average job takes 13% to 80% longer | no proven difference |
-| **Everything fits**, 4 runs | 9% to 46% more | 60% to 137% more |
+| **Need more memory than there is**, 3 workloads | 22% to 53% less in two, no proven difference in one | 60% to 91% less |
+| **Need more for a while**, 2 runs | no proven difference, and the average job takes 13% to 80% longer | no proven difference |
+| **Fit easily**, 4 runs | 9% to 46% more | 60% to 137% more |
 
 `heavy` adds about 12 ms to the start of a job. When a job ends, the next one starts about 50 ms later. [Benchmarks](docs/benchmarks.md) has every run, the method and the limits.
 
 ## Documentation
 
-| | |
+| Page | What is in it |
 | --- | --- |
 | [Configuration](docs/configuration.md) | every limit, resources, environment variables |
 | [Design](docs/design.md) | how it decides, known limits, alternatives considered |
