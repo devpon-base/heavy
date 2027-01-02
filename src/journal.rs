@@ -235,9 +235,26 @@ fn newest_rows<T>(path: &Path, field: &str, value: &str, count: usize, read: imp
     if value.is_empty() {
         return Vec::new();
     }
-    let text = tail(path, HISTORY_LOG_BYTES).unwrap_or_default();
-    let text = String::from_utf8_lossy(&text);
-    let row = |line: &str| serde_json::from_str::<Value>(line).ok().filter(|row| row[field] == value);
+    let mut bytes = USAGE_LOG_BYTES;
+    loop {
+        let text = tail(path, bytes).unwrap_or_default();
+        let is_all = (text.len() as u64) < bytes || bytes >= HISTORY_LOG_BYTES;
+        let found = newest_rows_in(&String::from_utf8_lossy(&text), field, value, count, &read);
+        // The newest rows are near the end of the log, so most looks stop here.
+        if is_all || found.len() >= count {
+            return found;
+        }
+        bytes *= 8;
+    }
+}
+
+fn newest_rows_in<T>(
+    text: &str,
+    field: &str,
+    value: &str,
+    count: usize,
+    read: &impl Fn(&Value) -> Option<T>,
+) -> Vec<T> {
     let mut end = text.len();
     let lines = std::iter::from_fn(|| {
         let at = text[..end].rfind(value)?;
@@ -246,6 +263,7 @@ fn newest_rows<T>(path: &Path, field: &str, value: &str, count: usize, read: imp
         end = start;
         Some(&text[start..stop])
     });
+    let row = |line: &str| serde_json::from_str::<Value>(line).ok().filter(|row| row[field] == value);
     lines.filter_map(row).filter_map(|row| read(&row)).take(count).collect()
 }
 

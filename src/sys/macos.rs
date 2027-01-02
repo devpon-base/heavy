@@ -2,7 +2,7 @@
 
 use std::sync::OnceLock;
 
-use super::{Counters, Pressure, Process};
+use super::{Counters, Memory, Pressure, Process};
 use crate::model::Pid;
 
 /// `ru_maxrss` is in bytes here.
@@ -14,9 +14,14 @@ const SSTOP: u32 = 4;
 const HOST_CPU_LOAD_INFO: i32 = 3;
 const PROCESSOR_CPU_LOAD_INFO: i32 = 2;
 const RUSAGE_INFO_V0: i32 = 0;
-/// Where `ri_phys_footprint`, 64 bits wide, sits in `struct rusage_info_v0`, in 64-bit words.
+/// Where `ri_resident_size` and `ri_phys_footprint` sit in `struct rusage_info_v0`, in 64-bit words.
+const RESIDENT_WORD: usize = 8;
 const FOOTPRINT_WORD: usize = 9;
+const PRESSURE_WARN: u64 = 2;
 const PRESSURE_CRITICAL: u64 = 4;
+/// Where the counts of purgeable and of file pages sit in `struct vm_statistics64`, in 32-bit words.
+const PURGEABLE_WORD: usize = 22;
+const FILE_PAGES_WORD: usize = 34;
 const HOST_VM_INFO64: i32 = 4;
 const HOST_VM_INFO64_COUNT: u32 = 38;
 /// Where `swapins`, a 64-bit count of pages, starts in `struct vm_statistics64`, in 32-bit words.
@@ -104,11 +109,14 @@ pub fn counters() -> Option<Counters> {
     })
 }
 
-/// Memory that `pid` uses, compressed or swapped out parts included, as Activity Monitor shows it.
-pub fn footprint(pid: Pid) -> Option<u64> {
+/// The footprint is what Activity Monitor shows. It leaves out the files `pid` mapped, which can be dropped.
+pub fn memory(pid: Pid) -> Option<Memory> {
     let mut usage = [0u64; 32];
     // SAFETY: the buffer is larger than `struct rusage_info_v0`.
-    (unsafe { proc_pid_rusage(pid as i32, RUSAGE_INFO_V0, usage.as_mut_ptr()) } == 0).then(|| usage[FOOTPRINT_WORD])
+    (unsafe { proc_pid_rusage(pid as i32, RUSAGE_INFO_V0, usage.as_mut_ptr()) } == 0).then(|| Memory {
+        all_bytes: usage[FOOTPRINT_WORD],
+        resident_bytes: usage[FOOTPRINT_WORD].min(usage[RESIDENT_WORD]),
+    })
 }
 
 fn sysctl(name: &std::ffi::CStr) -> Option<u64> {
@@ -135,27 +143,34 @@ fn idle_ticks() -> Option<u64> {
     }
 }
 
+/// Pages that a job can get without anything being compressed or written out. The file pages hold the speculative ones.
+fn available_pages() -> Option<u64> {
+    let now = || {
+        let free = sysctl(c"vm.page_free_count")?;
+        Some(free + sysctl(c"vm.page_purgeable_count")? + sysctl(c"vm.page_pageable_external_count")?)
+    };
+    // A sandbox can deny the exact counts. These are up to a second old.
+    now().or_else(|| {
+        let vm = vm_statistics()?;
+        Some([0, PURGEABLE_WORD, FILE_PAGES_WORD].iter().map(|word| u64::from(vm[*word])).sum())
+    })
+}
+
 pub fn pressure() -> Option<Pressure> {
-    // Pages that a job can get without anything being compressed or written out.
-    let pages: u64 = [
-        sysctl(c"vm.page_free_count")?,
-        sysctl(c"vm.page_speculative_count").unwrap_or(0),
-        sysctl(c"vm.page_purgeable_count").unwrap_or(0),
-        sysctl(c"vm.page_pageable_external_count").unwrap_or(0),
-    ]
-    .iter()
-    .sum();
-    // SAFETY: `sysconf` takes a plain number.
-    let (page_bytes, ticks_per_second) =
-        unsafe { (libc::sysconf(libc::_SC_PAGESIZE) as u64, libc::sysconf(libc::_SC_CLK_TCK) as f64) };
+    // SAFETY: `sysconf` takes plain numbers.
+    let [page_bytes, pages, ticks_per_second] =
+        [libc::_SC_PAGESIZE, libc::_SC_PHYS_PAGES, libc::_SC_CLK_TCK].map(|name| unsafe { libc::sysconf(name) } as u64);
+    let counters = counters()?;
+    let level = sysctl(c"kern.memorystatus_vm_pressure_level");
     Some(Pressure {
-        memory_bytes: sysctl(c"hw.memsize")?,
-        headroom_bytes: pages * page_bytes,
+        memory_bytes: pages * page_bytes,
+        headroom_bytes: available_pages()? * page_bytes,
         cores: f64::from(super::cores()),
-        idle_core_seconds: idle_ticks()? as f64 / ticks_per_second,
-        quota_used: None,
-        swap_in_bytes: counters()?.swap_in_bytes,
+        idle_core_seconds: idle_ticks().unwrap_or(counters.idle_ticks) as f64 / ticks_per_second as f64,
+        quotas: Vec::new(),
+        swap_in_bytes: counters.swap_in_bytes,
         stalled_seconds: 0.0,
-        is_critical: sysctl(c"kern.memorystatus_vm_pressure_level").is_some_and(|level| level >= PRESSURE_CRITICAL),
+        is_tight: level.is_none_or(|level| level >= PRESSURE_WARN),
+        is_critical: level.is_some_and(|level| level >= PRESSURE_CRITICAL),
     })
 }

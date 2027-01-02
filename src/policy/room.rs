@@ -2,6 +2,7 @@
 
 use super::{SlotState, View};
 use crate::model::Demand;
+use crate::sys::Memory;
 
 const MIB: u64 = 1 << 20;
 /// What a job takes that no run is known of: about the largest one in a hundred, or a quarter of a small machine.
@@ -13,6 +14,7 @@ const LEAST_MARGIN: u64 = 1024 * MIB;
 const SPIN_UP_SECONDS: f64 = 2.0;
 /// A holder that names no demand shows its memory in the headroom after this long.
 const UNNAMED_SECONDS: f64 = 60.0;
+const CLOCK_CORRECTION: f64 = 60.0;
 /// 100 pages of 16 KiB a second: under it two more jobs slowed the others by 2%, over it by 60% to 90%.
 const MOST_SWAP_IN_BYTES: f64 = 1_638_400.0;
 /// The share of time in which some process may stand still for lack of memory.
@@ -28,8 +30,8 @@ pub struct Room {
     pub rates: Option<Rates>,
     /// Since when memory was last seen to be short, in seconds. `None` when it was not.
     pub calm_seconds: Option<f64>,
-    /// Per slot, the memory its job's processes use now. Empty where the processes cannot be seen.
-    pub footprints: Vec<u64>,
+    /// Per slot, the memory its job's processes use now. Nothing where the processes cannot be seen.
+    pub footprints: Vec<Memory>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -68,32 +70,37 @@ pub fn fits(view: &View, room: &Room) -> bool {
     // Copies of one command often grow alike, so what one has reached counts for all of them.
     let need = |demand: &Demand| {
         let reached = busy.iter().filter(|job| demand.group.is_some() && job.demand.group == demand.group);
-        let most = reached.map(|job| job.footprint).max().unwrap_or(0);
+        let most = reached.map(|job| job.footprint.all_bytes).max().unwrap_or(0);
         (u64::from(demand.memory_mib) * MIB).max(most + most / 4)
     };
-    let promised: u64 = busy.iter().map(|job| need(&job.demand).saturating_sub(job.footprint)).sum();
+    let promised: u64 = busy.iter().map(|job| need(&job.demand).saturating_sub(job.footprint.resident_bytes)).sum();
     let margin = LEAST_MARGIN.max((room.memory_bytes as f64 * MARGIN_SHARE) as u64);
     need(&room.mine) + promised + margin <= room.headroom_bytes
 }
 
 struct Running {
     demand: Demand,
-    footprint: u64,
+    footprint: Memory,
     age: f64,
 }
 
 fn running(view: &View, room: &Room, slot: usize, state: &SlotState) -> Option<Running> {
-    let SlotState::Busy { job, demand, .. } = state else { return None };
-    let started = job.and_then(|job| job.start).map(|start| start.0 as f64 / 1e9);
-    // A start after now is of a clock that moved, and a holder that wrote nothing yet has just started.
-    let age = started.map_or(0.0, |start| view.now_epoch - start);
-    let age = if age < 0.0 { f64::INFINITY } else { age };
-    let demand = match demand {
-        Some(demand) => *demand,
-        None if age < UNNAMED_SECONDS => unknown(room.memory_bytes),
-        None => Demand { memory_mib: 0, centicores: 0, group: None },
+    let age = match state {
+        SlotState::Free => return None,
+        // It may be busy, and a holder that wrote nothing yet has just started.
+        SlotState::Denied | SlotState::Busy { job: None, .. } => 0.0,
+        SlotState::Busy { job: Some(job), .. } => job.start.map_or(f64::INFINITY, |start| {
+            let age = view.now_epoch - start.0 as f64 / 1e9;
+            // A start long after now is of a clock that was set back.
+            if age < -CLOCK_CORRECTION { f64::INFINITY } else { age.max(0.0) }
+        }),
     };
-    Some(Running { demand, footprint: room.footprints.get(slot).copied().unwrap_or(0), age })
+    let demand = match state {
+        SlotState::Busy { demand: Some(demand), .. } => *demand,
+        _ if age < UNNAMED_SECONDS => unknown(room.memory_bytes),
+        _ => Demand { memory_mib: 0, centicores: 0, group: None },
+    };
+    Some(Running { demand, footprint: room.footprints.get(slot).copied().unwrap_or_default(), age })
 }
 
 #[cfg(test)]
@@ -141,7 +148,13 @@ mod tests {
             headroom_bytes: headroom_mib * MIB,
             rates: Some(Rates { idle_cores, swap_in_bytes: 0.0, stalled_share: 0.0 }),
             calm_seconds: None,
-            footprints: jobs.iter().map(|(_, _, footprint)| footprint * MIB).collect(),
+            footprints: jobs
+                .iter()
+                .map(|(_, _, footprint)| {
+                    let bytes = footprint * MIB;
+                    Memory { all_bytes: bytes, resident_bytes: bytes }
+                })
+                .collect(),
         };
         (view, room)
     }
@@ -160,6 +173,15 @@ mod tests {
         assert!(!with(large, 3400, 4.0, &[young; 5]), "five jobs still need 3900 MiB of the 3400");
         let grown = (10.0, Some(large), 664);
         assert!(with(large, 3400, 4.0, &[grown; 5]), "they take 830 MiB more, and 830 and the margin fit beside that");
+    }
+
+    #[test]
+    fn memory_that_was_swapped_out_comes_back_as_need() {
+        let large = demand(830, 25, 1);
+        let (view, mut room) = look(large, 2300, 4.0, &[(10.0, Some(large), 830)]);
+        assert!(fits(&view, &room));
+        room.footprints[0].resident_bytes = 100 * MIB;
+        assert!(!fits(&view, &room));
     }
 
     #[test]
@@ -185,6 +207,13 @@ mod tests {
         let small = demand(128, 25, 1);
         assert!(!with(small, 2600, 4.0, &[(59.0, None, 0)]), "1536 MiB may come");
         assert!(with(small, 2600, 4.0, &[(60.0, None, 0)]));
+        assert!(!with(small, 2600, 4.0, &[(-1.0, None, 0)]), "the clock was corrected by a second");
+        assert!(with(small, 2600, 4.0, &[(-3600.0, None, 0)]), "an hour ahead would count as new for an hour");
+        let (mut view, room) = look(small, 2600, 4.0, &[(60.0, None, 0)]);
+        for state in [SlotState::Denied, SlotState::Busy { job: None, dir: None, demand: None }] {
+            view.slots = vec![state];
+            assert!(!fits(&view, &room), "nobody knows what it will take");
+        }
     }
 
     #[test]

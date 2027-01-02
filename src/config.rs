@@ -279,6 +279,10 @@ pub fn load(file: Option<&str>, env: impl Fn(&str) -> Option<String>, cores: u32
     let (extra, ranks) = match values.extra {
         Some(FileExtra::Ranks(ranks)) => (ranks.len(), ranks),
         Some(FileExtra::Count(count)) if sets_a_limit => {
+            let most = DEFAULT_RANKS.len();
+            if count > most {
+                problems.push(format!("extra = {count} gives {most} slots, because a limit that is set here turns on the built-in limits, and there are {most} of them"));
+            }
             let ranks: Vec<FileRank> = DEFAULT_RANKS.into_iter().take(count).collect();
             (ranks.len(), ranks)
         }
@@ -709,6 +713,8 @@ mod tests {
         assert_eq!([0, 2, 16].map(|count| policy(&format!("extra = {count}")).layout.extra), [0, 2, 16]);
         assert_eq!(policy("extra = []").layout.extra, 0);
         assert_eq!(ranks("extra = 2\nsettle_seconds = 1"), ranks("settle_seconds = 1")[..2]);
+        let too_many = load(Some("extra = 8\nsettle_seconds = 1"), no_env, 10);
+        assert_eq!((too_many.config.policy.layout.extra, too_many.problems.len()), (4, 1));
         let own = ranks(
             "[[extra]]\nload_per_core = 1\nmin_free_percent = 40\n\
              [[extra]]\nload_per_core = 0.5\nmin_free_percent = 60\nmin_idle_share = 0.5\nmax_swap_in_kib_per_second = 8\n",

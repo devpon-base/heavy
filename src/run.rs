@@ -59,9 +59,7 @@ pub fn run(context: &Context, request: &Request) -> i32 {
     let key =
         context.directory.map(|directory| classify::command_key(directory, &request.argv, context.files).to_string());
     let group = context.directory.map(|directory| classify::group_key(directory, &request.program, context.files));
-    let demand = group
-        .and_then(|group| journal::forecast(&context.store.log_path(), group))
-        .unwrap_or_else(|| Demand { group, ..room::unknown(sys::memory_bytes()) });
+    let mut known_demand = None;
     let mut first = true;
     loop {
         let (slot, wait_for, may_wait) = match Plan::of(&request.needs, &nesting) {
@@ -78,6 +76,13 @@ pub fn run(context: &Context, request: &Request) -> i32 {
             lane = Lane::Short;
         }
         first = false;
+        let demand = *known_demand.get_or_insert_with(|| {
+            let forecast = group.and_then(|group| journal::forecast(&context.store.log_path(), group));
+            forecast.unwrap_or_else(|| {
+                let memory_bytes = sys::pressure().map_or(0, |pressure| pressure.memory_bytes);
+                Demand { group, ..room::unknown(memory_bytes) }
+            })
+        });
         let job = Job {
             context,
             request,
@@ -357,7 +362,7 @@ fn measure_until(
             Err(_) if limit.is_some_and(|limit| started.elapsed() >= limit) => return (None, peak),
             Err(_) => {}
         }
-        peak = peak.max(sys::tree_footprints(&[child]).values().sum());
+        peak = peak.max(sys::tree_memory(&[child]).values().map(|memory| memory.all_bytes).sum());
         next = looks.next().unwrap_or(started.elapsed() + MEASURE_AFTER[2]);
     }
 }

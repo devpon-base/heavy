@@ -1,9 +1,9 @@
 //! Process and memory readings on Linux, from `/proc`.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use super::{Counters, Pressure, Process};
+use super::{Counters, Memory, Pressure, Process};
 use crate::model::Pid;
 
 /// `ru_maxrss` is in kilobytes here.
@@ -70,84 +70,128 @@ pub fn counters() -> Option<Counters> {
     })
 }
 
-/// Memory that only `pid` uses, swapped out or not. Files it mapped can be dropped, so they do not count.
-pub fn footprint(pid: Pid) -> Option<u64> {
+/// Files that `pid` mapped can be dropped, so they do not count.
+pub fn memory(pid: Pid) -> Option<Memory> {
     let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
     let bytes = |key: &str| kilobytes(&status, key).unwrap_or(0) * 1024;
-    Some(bytes("RssAnon:") + bytes("VmSwap:"))
+    let resident_bytes = bytes("RssAnon:");
+    Some(Memory { all_bytes: resident_bytes + bytes("VmSwap:"), resident_bytes })
 }
 
 fn kilobytes(text: &str, key: &str) -> Option<u64> {
     text.lines().find_map(|line| line.strip_prefix(key)?.trim().strip_suffix("kB")?.trim().parse().ok())
 }
 
-/// The tightest limits of the control groups around a process.
-#[derive(Debug, Default, PartialEq)]
-struct Limits {
-    memory_bytes: Option<u64>,
-    headroom_bytes: Option<u64>,
-    /// The cores of the tightest quota, and the core seconds its group used.
-    quota: Option<(f64, f64)>,
-}
-
-fn limits_around(root: &Path, group: &str) -> Limits {
-    let mut found = Limits::default();
-    let mut directory: PathBuf = root.join(group.trim_start_matches('/'));
-    while directory.starts_with(root) {
-        let read = |name: &str| fs::read_to_string(directory.join(name)).unwrap_or_default();
-        let number = |name: &str| read(name).trim().parse::<u64>().ok();
-        if let Some(max) = number("memory.max") {
-            // Files that were read once can be dropped when memory is short.
-            let droppable = field(&read("memory.stat"), "inactive_file ").unwrap_or(0);
-            let used = number("memory.current").unwrap_or(0).saturating_sub(droppable);
-            found.memory_bytes = Some(found.memory_bytes.map_or(max, |least| least.min(max)));
-            let headroom = max.saturating_sub(used);
-            found.headroom_bytes = Some(found.headroom_bytes.map_or(headroom, |least| least.min(headroom)));
-        }
-        let quota = read("cpu.max");
-        let mut words = quota.split_whitespace().map(str::parse::<f64>);
-        if let (Some(Ok(time)), Some(Ok(period))) = (words.next(), words.next())
-            && found.quota.is_none_or(|(least, _)| time / period < least)
-        {
-            let used = field(&read("cpu.stat"), "usage_usec ").unwrap_or(0);
-            found.quota = Some((time / period, used as f64 / 1e6));
-        }
-        if !directory.pop() {
-            break;
-        }
-    }
-    found
-}
-
 fn field(text: &str, key: &str) -> Option<u64> {
     text.lines().find_map(|line| line.strip_prefix(key)?.trim().parse().ok())
 }
 
+/// The limits of the control groups around a process.
+#[derive(Debug, PartialEq)]
+struct Limits {
+    /// The least of them, or the most there is where none is set.
+    memory_bytes: u64,
+    headroom_bytes: u64,
+    /// The cores of each quota, and the core seconds its group used.
+    quotas: Vec<(f64, f64)>,
+}
+
+/// `None` when a group has a limit and does not say how much of it is used.
+fn limits_around(root: &Path, group: &str) -> Option<Limits> {
+    let mut found = Limits { memory_bytes: u64::MAX, headroom_bytes: u64::MAX, quotas: Vec::new() };
+    for directory in root.join(group.trim_start_matches('/')).ancestors().take_while(|path| path.starts_with(root)) {
+        let read = |name: &str| fs::read_to_string(directory.join(name)).ok();
+        if let Some(max) = read("memory.max").and_then(|max| max.trim().parse::<u64>().ok()) {
+            // Files that were read once can be dropped when memory is short.
+            let droppable = field(&read("memory.stat")?, "inactive_file ").unwrap_or(0);
+            let used: u64 = read("memory.current")?.trim().parse().ok()?;
+            found.memory_bytes = found.memory_bytes.min(max);
+            found.headroom_bytes = found.headroom_bytes.min(max.saturating_sub(used.saturating_sub(droppable)));
+        }
+        let quota = read("cpu.max").unwrap_or_default();
+        let mut words = quota.split_whitespace().map(str::parse::<f64>);
+        if let (Some(Ok(time)), Some(Ok(period))) = (words.next(), words.next()) {
+            found.quotas.push((time / period, field(&read("cpu.stat")?, "usage_usec ")? as f64 / 1e6));
+        }
+    }
+    Some(found)
+}
+
+/// How many cores a list such as `0-3,8` allows, and their idle ticks by the lines of `/proc/stat`.
+fn allowed_cores(list: &str, stat: &str) -> Option<(f64, u64)> {
+    let (mut cores, mut idle) = (0.0, 0);
+    for range in list.trim().split(',') {
+        let (first, last) = range.split_once('-').unwrap_or((range, range));
+        for core in first.parse::<u32>().ok()?..=last.parse().ok()? {
+            let ticks = stat.lines().find_map(|line| line.strip_prefix(&format!("cpu{core} ")))?;
+            idle += ticks.split(' ').nth(3)?.parse::<u64>().ok()?;
+            cores += 1.0;
+        }
+    }
+    Some((cores, idle))
+}
+
 pub fn pressure() -> Option<Pressure> {
     let meminfo = fs::read_to_string("/proc/meminfo").ok()?;
-    let counters = counters()?;
-    // SAFETY: `sysconf` takes a plain number.
-    let ticks_per_second = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64;
+    let stat = fs::read_to_string("/proc/stat").ok()?;
+    let status = fs::read_to_string("/proc/self/status").ok()?;
+    let allowed = status.lines().find_map(|line| line.strip_prefix("Cpus_allowed_list:"))?;
+    let (cores, idle_ticks) = allowed_cores(allowed, &stat)?;
     let group = fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
-    let limits = group
-        .lines()
-        .find_map(|line| line.strip_prefix("0::"))
-        .map_or(Limits::default(), |group| limits_around(Path::new("/sys/fs/cgroup"), group));
-    let memory = kilobytes(&meminfo, "MemTotal:")? * 1024;
-    let headroom = kilobytes(&meminfo, "MemAvailable:")? * 1024;
-    let cores = std::thread::available_parallelism().map_or(1.0, |cores| cores.get() as f64);
-    let idle = counters.idle_ticks as f64 / ticks_per_second;
+    let group = group.lines().find_map(|line| line.strip_prefix("0::")).unwrap_or("/");
+    let limits = limits_around(Path::new("/sys/fs/cgroup"), group)?;
     let stall = fs::read_to_string("/proc/pressure/memory").unwrap_or_default();
     let stalled =
         stall.lines().find_map(|line| line.strip_prefix("some ")?.rsplit_once("total=")?.1.parse::<f64>().ok());
+    // SAFETY: `sysconf` takes a plain number.
+    let ticks_per_second = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64;
     Some(Pressure {
-        memory_bytes: limits.memory_bytes.map_or(memory, |limit| limit.min(memory)),
-        headroom_bytes: limits.headroom_bytes.map_or(headroom, |left| left.min(headroom)),
+        memory_bytes: limits.memory_bytes.min(kilobytes(&meminfo, "MemTotal:")? * 1024),
+        headroom_bytes: limits.headroom_bytes.min(kilobytes(&meminfo, "MemAvailable:")? * 1024),
         cores,
-        idle_core_seconds: idle,
-        quota_used: limits.quota,
-        swap_in_bytes: counters.swap_in_bytes,
+        idle_core_seconds: idle_ticks as f64 / ticks_per_second,
+        quotas: limits.quotas,
+        swap_in_bytes: counters()?.swap_in_bytes,
         stalled_seconds: stalled.unwrap_or(0.0) / 1e6,
+        is_tight: false,
         is_critical: false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn the_tightest_limit_of_the_groups_around_a_process_counts() {
+        let root = std::env::temp_dir().join(format!("heavy-cgroup-{}", std::process::id()));
+        let inner = root.join("outer/inner");
+        fs::create_dir_all(&inner).unwrap();
+        let write = |path: &str, text: &str| fs::write(root.join(path), text).unwrap();
+        write("outer/memory.max", &(4096 * MIB).to_string());
+        write("outer/memory.current", &(3840 * MIB).to_string());
+        write("outer/memory.stat", &format!("anon 1\ninactive_file {}\n", 128 * MIB));
+        write("outer/cpu.max", "400000 100000\n");
+        write("outer/cpu.stat", "usage_usec 7000000\nuser_usec 1\n");
+        write("outer/inner/memory.max", "max\n");
+        write("outer/inner/cpu.max", "max 100000\n");
+        let limits = || limits_around(&root, "/outer/inner");
+        let expected = Limits { memory_bytes: 4096 * MIB, headroom_bytes: 384 * MIB, quotas: vec![(4.0, 7.0)] };
+        assert_eq!(limits(), Some(expected));
+        fs::remove_file(root.join("outer/memory.current")).unwrap();
+        assert_eq!(limits(), None, "a limit that does not say what is used is not room");
+        fs::remove_dir_all(&root).unwrap();
+        let none = Limits { memory_bytes: u64::MAX, headroom_bytes: u64::MAX, quotas: Vec::new() };
+        assert_eq!(limits(), Some(none));
+    }
+
+    #[test]
+    fn only_the_cores_this_process_may_use_count_as_idle() {
+        let stat = "cpu  4 0 4 60 0\ncpu0 1 0 1 10 0\ncpu1 1 0 1 20 0\ncpu2 2 0 2 30 0\n";
+        assert_eq!(allowed_cores("\t0-1\n", stat), Some((2.0, 30)));
+        assert_eq!(allowed_cores("0,2", stat), Some((2.0, 40)));
+        assert_eq!(allowed_cores("3", stat), None);
+    }
 }

@@ -17,6 +17,9 @@ use crate::sys;
 /// A nested job that waited this long while no slot changed hands may be waiting for a job that waits for it.
 const STALLED_LOAN: Duration = Duration::from_secs(600);
 
+/// The pause of a waiter with three others ahead of it.
+const NEAR: Duration = Duration::from_millis(200);
+
 /// How long an error may last that is not a sandbox's answer, such as a full file table.
 const PASSING_TROUBLE: Duration = Duration::from_secs(30);
 
@@ -85,6 +88,7 @@ pub fn acquire(store: &Store, policy: &Policy, want: &Want) -> io::Result<Acquir
         lane_ticket: None,
         seen: Default::default(),
         demand: want.demand,
+        is_near: true,
     };
     // One arrival time in every line, so all lines order two waiters the same way. Kept until the job may run.
     let mut resource_tickets = Vec::new();
@@ -211,6 +215,7 @@ pub fn acquire(store: &Store, policy: &Policy, want: &Want) -> io::Result<Acquir
                 "waited 10 minutes for the slot of the job around this one while no slot changed hands: if that job waits for this one, neither can go on",
             );
         }
+        me.is_near = pause <= NEAR;
         std::thread::sleep(pause);
     }
 }
@@ -308,6 +313,7 @@ fn take_extra(
     let Some(extras) = store.take(&store.extras_path())? else {
         return Ok(None);
     };
+    observer.read_memory_again();
     let view = observer.view(me);
     if !gate::open_slots(&view, me.lane, policy).contains(&slot) {
         return Ok(None);

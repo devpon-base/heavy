@@ -43,11 +43,12 @@ Options:
 Queue:
   A normal slot goes to the directory that used the normal slots least in the last hour, unless a
   job waited for 4 hours. Short jobs run in arrival order.
-  Up to 4 more jobs run in extra slots while the machine has room, short jobs first. Each one more
-  needs a lower load, more free memory, more idle cores and little swapping, and from the
-  second on they start at least 2 seconds apart. No running job is stopped when the room goes away.
+  Up to 16 more jobs run in extra slots, short jobs first, while the next one fits: its last runs
+  say what memory it needs, and that must be left beside what the running jobs will still take,
+  with a core idle and little swapping. No running job is stopped when the room goes away.
+  Limits of your own in config.toml replace this rule.
   A check that is safe to start twice goes to the short lane without --short when its last run
-  passed in half the limit.
+  passed and none of its last five took more than half the limit.
 
 Nesting:
   A heavy started inside a heavy job shares that job's slot. When the job cleared HEAVY_HELD from

@@ -18,6 +18,10 @@ const SHORTEST_RATE_TIME: Duration = Duration::from_secs(1);
 /// What the room rule measures over: a newcomer gets its first rates soon, and later ones are steadier.
 const FIRST_RATE_TIME: Duration = Duration::from_millis(100);
 const HALF_RATE_TIME: Duration = Duration::from_millis(500);
+/// Counts that can be a second old show what happens now after more than that.
+const SURE_RATE_TIME: Duration = Duration::from_millis(1100);
+/// After a longer gap, as of a laptop that slept, a rate says nothing about now.
+const LONGEST_RATE_TIME: Duration = Duration::from_secs(5);
 /// Looking at every process costs more than the rest of a look.
 const FOOTPRINTS_LAST: Duration = Duration::from_millis(250);
 
@@ -32,7 +36,7 @@ pub struct Observer<'a> {
     rates: Option<Rates>,
     meter: Meter,
     /// The memory of each running job by the pid of its `heavy`, and when it was read.
-    footprints: Option<(Instant, HashMap<Pid, u64>)>,
+    footprints: Option<(Instant, HashMap<Pid, sys::Memory>)>,
     /// A start time of an extra job that is after now, and when this process first saw it.
     moved_start: Option<(f64, f64)>,
 }
@@ -83,28 +87,41 @@ impl Meter {
     fn read(&mut self) -> Option<(sys::Pressure, Option<room::Rates>)> {
         let (now, pressure) = (Instant::now(), sys::pressure()?);
         let since = |at: Instant| now.duration_since(at);
-        let rates = self.older.filter(|(at, _)| since(*at) >= FIRST_RATE_TIME).map(|(at, before)| {
-            let seconds = since(at).as_secs_f64();
-            let idle = (pressure.idle_core_seconds - before.idle_core_seconds) / seconds;
-            let quota_left = pressure
-                .quota_used
-                .zip(before.quota_used)
-                .map_or(f64::INFINITY, |(now, before)| now.0 - (now.1 - before.1) / seconds);
-            room::Rates {
-                idle_cores: idle.min(quota_left).min(pressure.cores),
-                swap_in_bytes: pressure.swap_in_bytes.saturating_sub(before.swap_in_bytes) as f64 / seconds,
-                stalled_share: (pressure.stalled_seconds - before.stalled_seconds) / seconds,
-            }
-        });
+        let is_too_old = |kept: &Option<(Instant, sys::Pressure)>| {
+            kept.as_ref().is_some_and(|(at, _)| since(*at) > LONGEST_RATE_TIME)
+        };
+        if is_too_old(&self.newer) || is_too_old(&self.older) {
+            (self.older, self.newer) = (None, None);
+        }
+        let least = if pressure.is_tight { SURE_RATE_TIME } else { FIRST_RATE_TIME };
+        let kept = [&self.older, &self.newer].into_iter().flatten().find(|(at, _)| since(*at) >= least);
+        let rates = kept.and_then(|(at, before)| rates_between(before, &pressure, since(*at).as_secs_f64()));
         if pressure.is_critical || rates.is_some_and(|rates| rates.show_short_memory()) {
             self.short_at = Some(now);
         }
-        if self.newer.is_none_or(|(at, _)| since(at) >= HALF_RATE_TIME) {
-            self.older = self.newer.or(Some((now, pressure)));
-            self.newer = Some((now, pressure));
+        if self.newer.as_ref().is_none_or(|(at, _)| since(*at) >= HALF_RATE_TIME) {
+            let now = Some((now, pressure.clone()));
+            self.older = std::mem::replace(&mut self.newer, now);
         }
         Some((pressure, rates))
     }
+}
+
+/// `None` when a counter went back or the quotas changed, as after a move to another container.
+fn rates_between(before: &sys::Pressure, after: &sys::Pressure, seconds: f64) -> Option<room::Rates> {
+    let rate = |before: f64, after: f64| (after >= before).then_some((after - before) / seconds);
+    let mut idle_cores = rate(before.idle_core_seconds, after.idle_core_seconds)?.min(after.cores);
+    if before.quotas.len() != after.quotas.len() {
+        return None;
+    }
+    for ((_, before), (cores, after)) in before.quotas.iter().zip(&after.quotas) {
+        idle_cores = idle_cores.min(cores - rate(*before, *after)?);
+    }
+    Some(room::Rates {
+        idle_cores,
+        swap_in_bytes: rate(before.swap_in_bytes as f64, after.swap_in_bytes as f64)?,
+        stalled_share: rate(before.stalled_seconds, after.stalled_seconds)?,
+    })
 }
 
 pub fn epoch_seconds() -> f64 {
@@ -146,7 +163,9 @@ impl<'a> Observer<'a> {
     /// when a turn is decided: with a hundred waiters, checking each ticket at each look would cost more than all else.
     pub fn view(&mut self, me: &Waiter) -> View {
         let mut view = self.machine_view();
-        if self.policy.by_room && me.slot != SlotNeed::Shared {
+        let extra_is_free = self.store.layout.extra().any(|slot| view.slots[usize::from(slot.0)] == SlotState::Free);
+        // Every process is looked at for this, so the many waiters far back leave it until they come nearer.
+        if self.policy.by_room && me.slot != SlotNeed::Shared && me.is_near && extra_is_free {
             view.room = self.room(me, &view.slots);
             let rates = view.room.as_ref().and_then(|room| room.rates);
             view.machine.idle_share = rates.map(|rates| (rates.idle_cores / f64::from(sys::cores())).clamp(0.0, 1.0));
@@ -175,6 +194,11 @@ impl<'a> Observer<'a> {
         view
     }
 
+    /// Forgets what the running jobs use, so the next look reads it again.
+    pub fn read_memory_again(&mut self) {
+        self.footprints = None;
+    }
+
     fn room(&mut self, me: &Waiter, slots: &[SlotState]) -> Option<Room> {
         let (pressure, rates) = self.meter.read()?;
         let holder = |slot: &SlotState| match slot {
@@ -184,7 +208,7 @@ impl<'a> Observer<'a> {
         // Without rates no extra slot opens, so the walk would be for nothing.
         if rates.is_some() && self.footprints.as_ref().is_none_or(|(at, _)| at.elapsed() >= FOOTPRINTS_LAST) {
             let holders: Vec<Pid> = slots.iter().filter_map(holder).collect();
-            self.footprints = Some((Instant::now(), sys::tree_footprints(&holders)));
+            self.footprints = Some((Instant::now(), sys::tree_memory(&holders)));
         }
         let footprint = |slot| Some(*self.footprints.as_ref()?.1.get(&holder(slot)?)?);
         Some(Room {
@@ -193,7 +217,7 @@ impl<'a> Observer<'a> {
             headroom_bytes: pressure.headroom_bytes,
             rates,
             calm_seconds: self.meter.short_at.map(|at| at.elapsed().as_secs_f64()),
-            footprints: slots.iter().map(|slot| footprint(slot).unwrap_or(0)).collect(),
+            footprints: slots.iter().map(|slot| footprint(slot).unwrap_or_default()).collect(),
         })
     }
 

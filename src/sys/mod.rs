@@ -22,7 +22,7 @@ use linux as os;
 #[cfg(target_os = "macos")]
 use macos as os;
 
-pub use os::{all_pids, footprint, free_memory_percent, pressure, process};
+pub use os::{all_pids, free_memory_percent, memory, pressure, process};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Process {
@@ -92,8 +92,17 @@ pub fn counters() -> Option<Counters> {
     os::counters()
 }
 
+/// The memory that only one process, or one job, uses.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Memory {
+    /// With what was swapped out or compressed.
+    pub all_bytes: u64,
+    /// What it holds of the machine's memory now.
+    pub resident_bytes: u64,
+}
+
 /// What decides whether one more job fits. Two readings some time apart give rates.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Pressure {
     /// Memory that a container lets this process use, or all of it.
     pub memory_bytes: u64,
@@ -103,39 +112,36 @@ pub struct Pressure {
     pub cores: f64,
     /// Core seconds of the machine that stayed unused since boot.
     pub idle_core_seconds: f64,
-    /// The cores of a container's quota, and the core seconds used of it so far.
-    pub quota_used: Option<(f64, f64)>,
+    /// The cores of each quota around this process, and the core seconds used of it so far.
+    pub quotas: Vec<(f64, f64)>,
     pub swap_in_bytes: u64,
     /// Seconds in which some process stood still for lack of memory. Zero where the kernel does not say.
     pub stalled_seconds: f64,
+    /// The kernel says that memory is short, and its count of swap-ins can be a second old.
+    pub is_tight: bool,
     /// The kernel says that memory is nearly gone.
     pub is_critical: bool,
 }
 
-/// The memory of each of `roots` with everything it started, in bytes. A root that a sandbox hides is left out.
-pub fn tree_footprints(roots: &[Pid]) -> HashMap<Pid, u64> {
+/// The memory of each of `roots` with everything it started. A root that a sandbox hides is left out.
+pub fn tree_memory(roots: &[Pid]) -> HashMap<Pid, Memory> {
     let parents: HashMap<Pid, Pid> =
         all_pids().into_iter().filter_map(|pid| Some((pid, process(pid)?.parent))).collect();
-    let mut found: HashMap<Pid, u64> = HashMap::new();
+    let mut found: HashMap<Pid, Memory> = HashMap::new();
     for &pid in parents.keys() {
         let (mut at, mut steps) = (pid, 0);
         // A pid that was given out again in between could close a circle.
         while let Some(&parent) = parents.get(&at).filter(|_| steps < parents.len()) {
             if roots.contains(&at) {
-                *found.entry(at).or_default() += footprint(pid).unwrap_or(0);
+                let (sum, own) = (found.entry(at).or_default(), memory(pid).unwrap_or_default());
+                sum.all_bytes += own.all_bytes;
+                sum.resident_bytes += own.resident_bytes;
                 break;
             }
             (at, steps) = (parent, steps + 1);
         }
     }
     found
-}
-
-/// The memory of the machine, or zero where nobody says.
-pub fn memory_bytes() -> u64 {
-    // SAFETY: `sysconf` takes plain numbers.
-    let (pages, page_bytes) = unsafe { (libc::sysconf(libc::_SC_PHYS_PAGES), libc::sysconf(libc::_SC_PAGESIZE)) };
-    u64::try_from(pages).unwrap_or(0) * u64::try_from(page_bytes).unwrap_or(0)
 }
 
 /// The cores of the machine, not the share of them a container may use: the load is the machine's too.

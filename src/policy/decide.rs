@@ -190,6 +190,7 @@ mod tests {
             lane_ticket: lane_ticket.map(|ticket| ticket.name.clone()),
             seen: BTreeMap::new(),
             demand: crate::policy::room::unknown(0),
+            is_near: true,
         }
     }
 

@@ -122,6 +122,8 @@ pub struct Waiter {
     pub lane_ticket: Option<TicketName>,
     pub seen: BTreeMap<SlotIndex, Seen>,
     pub demand: Demand,
+    /// Whether it was near the front of its lane at the last look, or has not looked yet.
+    pub is_near: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]

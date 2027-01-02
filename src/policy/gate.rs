@@ -201,6 +201,26 @@ mod tests {
     }
 
     #[test]
+    fn by_room_the_fit_and_the_count_of_extras_decide_and_no_rank_does() {
+        let mut policy = Policy { by_room: true, ranks: Vec::new(), ..policy() };
+        let mut view = view(&[started(0.0)]);
+        view.machine = Machine::default();
+        assert!(!has_room(&view, &policy), "nobody measured the room");
+        let room = room::Room {
+            mine: room::unknown(1 << 33),
+            memory_bytes: 1 << 33,
+            headroom_bytes: 1 << 33,
+            rates: Some(room::Rates { idle_cores: 8.0, swap_in_bytes: 0.0, stalled_share: 0.0 }),
+            calm_seconds: None,
+            footprints: Vec::new(),
+        };
+        view.room = Some(room);
+        assert!(has_room(&view, &policy));
+        policy.layout.extra = 1;
+        assert!(!has_room(&view, &policy), "the one extra slot is taken");
+    }
+
+    #[test]
     fn a_higher_rank_needs_each_reading_within_its_limits() {
         let view = view(&[started(900.0)]);
         assert_eq!(next_rank(&view, &policy()), 2);
