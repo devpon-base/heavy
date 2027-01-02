@@ -118,6 +118,7 @@ fn rates_between(before: &sys::Pressure, after: &sys::Pressure, seconds: f64) ->
         idle_cores = idle_cores.min(cores - rate(*before, *after)?);
     }
     Some(room::Rates {
+        over_seconds: seconds,
         idle_cores,
         swap_in_bytes: rate(before.swap_in_bytes as f64, after.swap_in_bytes as f64)?,
         stalled_share: rate(before.stalled_seconds, after.stalled_seconds)?,

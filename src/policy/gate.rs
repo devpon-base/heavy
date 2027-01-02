@@ -210,7 +210,7 @@ mod tests {
             mine: room::unknown(1 << 33),
             memory_bytes: 1 << 33,
             headroom_bytes: 1 << 33,
-            rates: Some(room::Rates { idle_cores: 8.0, swap_in_bytes: 0.0, stalled_share: 0.0 }),
+            rates: Some(room::Rates { over_seconds: 1.0, idle_cores: 8.0, swap_in_bytes: 0.0, stalled_share: 0.0 }),
             calm_seconds: None,
             footprints: Vec::new(),
         };

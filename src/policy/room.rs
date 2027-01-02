@@ -10,8 +10,8 @@ const UNKNOWN_MEMORY: u64 = 4096 * MIB;
 /// Memory kept free for jobs that need more than they did before, as a share of all and at least this much.
 const MARGIN_SHARE: f64 = 0.08;
 const LEAST_MARGIN: u64 = 1024 * MIB;
-/// A job counts as using its cores for this long, because the idle time does not show a new job yet.
-const SPIN_UP_SECONDS: f64 = 2.0;
+/// How long a job can take to get going. Until then, its cores are still to come.
+const SPIN_UP_SECONDS: f64 = 0.5;
 /// A holder that names no demand shows its memory in the headroom after this long.
 const UNNAMED_SECONDS: f64 = 60.0;
 const CLOCK_CORRECTION: f64 = 60.0;
@@ -36,6 +36,8 @@ pub struct Room {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Rates {
+    /// The time they were measured over, up to now.
+    pub over_seconds: f64,
     pub idle_cores: f64,
     pub swap_in_bytes: f64,
     pub stalled_share: f64,
@@ -62,8 +64,9 @@ pub fn fits(view: &View, room: &Room) -> bool {
     }
     let busy: Vec<Running> =
         view.slots.iter().enumerate().filter_map(|(slot, state)| running(view, room, slot, state)).collect();
-    let claimed_cores: f64 =
-        busy.iter().filter(|job| job.age < SPIN_UP_SECONDS).map(|job| f64::from(job.demand.centicores) / 100.0).sum();
+    // The part of a job's cores that the idle time does not show, because the job is younger than the measurement.
+    let unseen = |job: &Running| (1.0 - (job.age - SPIN_UP_SECONDS) / rates.over_seconds).clamp(0.0, 1.0);
+    let claimed_cores: f64 = busy.iter().map(|job| unseen(job) * f64::from(job.demand.centicores) / 100.0).sum();
     if rates.idle_cores - claimed_cores < (f64::from(room.mine.centicores) / 100.0).min(1.0) {
         return false;
     }
@@ -146,7 +149,7 @@ mod tests {
             mine,
             memory_bytes: GUEST,
             headroom_bytes: headroom_mib * MIB,
-            rates: Some(Rates { idle_cores, swap_in_bytes: 0.0, stalled_share: 0.0 }),
+            rates: Some(Rates { over_seconds: 1.0, idle_cores, swap_in_bytes: 0.0, stalled_share: 0.0 }),
             calm_seconds: None,
             footprints: jobs
                 .iter()
@@ -196,8 +199,10 @@ mod tests {
     #[test]
     fn a_new_job_keeps_its_cores_until_the_idle_time_shows_them() {
         let job = demand(128, 100, 1);
-        assert!(!with(job, 4000, 1.5, &[(1.9, Some(job), 50)]));
-        assert!(with(job, 4000, 1.5, &[(2.0, Some(job), 50)]));
+        assert!(!with(job, 4000, 1.5, &[(0.5, Some(job), 50)]));
+        assert!(!with(job, 4000, 1.5, &[(0.9, Some(job), 50)]), "0.6 of its core is still to come");
+        assert!(with(job, 4000, 1.5, &[(1.0, Some(job), 50)]));
+        assert!(with(job, 4000, 1.0, &[(1.5, Some(job), 50)]), "the measurement holds all of it");
         assert!(with(demand(128, 800, 2), 4000, 1.0, &[]), "a wide job needs one idle core to start");
         assert!(!with(demand(128, 25, 2), 4000, 0.2, &[]));
     }
@@ -225,7 +230,7 @@ mod tests {
         room.calm_seconds = Some(3.0);
         assert!(fits(&view, &room));
         for (swap_in_bytes, stalled_share) in [(2e6, 0.0), (0.0, 0.06)] {
-            room.rates = Some(Rates { idle_cores: 4.0, swap_in_bytes, stalled_share });
+            room.rates = Some(Rates { over_seconds: 1.0, idle_cores: 4.0, swap_in_bytes, stalled_share });
             assert!(!fits(&view, &room));
         }
         room.rates = None;
