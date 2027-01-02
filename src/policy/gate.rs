@@ -207,7 +207,8 @@ mod tests {
         view.machine = Machine::default();
         assert!(!has_room(&view, &policy), "nobody measured the room");
         let room = room::Room {
-            mine: room::unknown(1 << 33),
+            mine: Default::default(),
+            learned: Default::default(),
             memory_bytes: 1 << 33,
             headroom_bytes: 1 << 33,
             rates: Some(room::Rates { over_seconds: 1.0, idle_cores: 8.0, swap_in_bytes: 0.0, stalled_share: 0.0 }),

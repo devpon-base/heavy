@@ -19,7 +19,7 @@ use crate::model::{
     StartId,
 };
 use crate::place::{self, HELD_ENV, Inherited, LENDER_ENV, RESOURCES_ENV};
-use crate::policy::{SlotState, room};
+use crate::policy::SlotState;
 use crate::store::{Store, epoch_seconds, write_holder};
 use crate::sys::{self, Exit};
 
@@ -77,11 +77,11 @@ pub fn run(context: &Context, request: &Request) -> i32 {
         }
         first = false;
         let demand = *known_demand.get_or_insert_with(|| {
-            let forecast = group.and_then(|group| journal::forecast(&context.store.log_path(), group));
-            forecast.unwrap_or_else(|| {
-                let memory_bytes = sys::pressure().map_or(0, |pressure| pressure.memory_bytes);
-                Demand { group, ..room::unknown(memory_bytes) }
-            })
+            let log = context.store.log_path();
+            Demand {
+                group,
+                forecast: group.and_then(|group| journal::forecast(&log, group, journal::HISTORY_LOG_BYTES)),
+            }
         });
         let job = Job {
             context,

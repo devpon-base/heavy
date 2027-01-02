@@ -5,7 +5,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::{Depth, LockState, Store};
 use crate::config::Policy;
-use crate::journal::UsageLog;
+use crate::journal::{ForecastLog, UsageLog};
 use crate::model::{Lane, Pid, QueueId, ResourceName, SlotIndex, SlotNeed};
 use crate::policy::gate;
 use crate::policy::room::{self, Room};
@@ -30,6 +30,7 @@ pub struct Observer<'a> {
     policy: &'a Policy,
     started: Instant,
     log: UsageLog,
+    forecasts: ForecastLog,
     /// Slots whose lock file this process cannot open for writing: it never tries them again.
     pub denied: BTreeSet<SlotIndex>,
     /// `None` for a process that no rule asks a rate of.
@@ -136,6 +137,7 @@ impl<'a> Observer<'a> {
             policy,
             started: Instant::now(),
             log: UsageLog::new(store.log_path()),
+            forecasts: ForecastLog::new(store.log_path()),
             denied: BTreeSet::new(),
             rates: (measures_rates && !policy.by_room).then(Rates::default),
             meter: Meter::default(),
@@ -211,9 +213,16 @@ impl<'a> Observer<'a> {
             let holders: Vec<Pid> = slots.iter().filter_map(holder).collect();
             self.footprints = Some((Instant::now(), sys::tree_memory(&holders)));
         }
+        let named = slots.iter().filter_map(|slot| match slot {
+            SlotState::Busy { demand, .. } => *demand,
+            _ => None,
+        });
+        let without = named.chain([me.demand]).filter(|demand| demand.forecast.is_none());
+        let learned = self.forecasts.of(without.filter_map(|demand| demand.group));
         let footprint = |slot| Some(*self.footprints.as_ref()?.1.get(&holder(slot)?)?);
         Some(Room {
             mine: me.demand,
+            learned,
             memory_bytes: pressure.memory_bytes,
             headroom_bytes: pressure.headroom_bytes,
             rates,

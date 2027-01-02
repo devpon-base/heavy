@@ -58,38 +58,51 @@ impl fmt::Display for GroupKey {
     }
 }
 
-/// What a job is expected to take of the machine.
+/// What a job is expected to take of the machine, as far as runs of its group tell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Demand {
+pub struct Forecast {
     pub memory_mib: u32,
     /// Hundredths of a core.
     pub centicores: u32,
-    /// `None` when no run is known, so nothing can be told from copies of it.
+}
+
+/// What a job says about its needs in the text of its slot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Demand {
+    /// `None` when its working directory cannot be read, so nothing can be told from copies of it.
     pub group: Option<GroupKey>,
+    /// `None` when no run was known when it came.
+    pub forecast: Option<Forecast>,
 }
 
 impl Demand {
     /// ```
-    /// use heavy::model::{Demand, GroupKey};
-    /// let demand = Demand { memory_mib: 640, centicores: 150, group: Some(GroupKey(7)) };
-    /// assert_eq!(demand.to_string(), "needs 640 150 00000007");
-    /// assert_eq!(Demand::parse(&demand.to_string()), Some(demand));
+    /// use heavy::model::{Demand, Forecast, GroupKey};
+    /// let known = Demand { group: Some(GroupKey(7)), forecast: Some(Forecast { memory_mib: 640, centicores: 150 }) };
+    /// assert_eq!(known.to_string(), "needs 640 150 00000007");
+    /// assert_eq!(Demand::parse(&known.to_string()), Some(known));
+    /// assert_eq!(Demand::parse("needs - - -"), Some(Demand::default()));
     /// ```
     pub fn parse(line: &str) -> Option<Self> {
         let mut words = line.strip_prefix("needs ")?.split(' ');
-        let memory_mib = words.next()?.parse().ok()?;
-        let centicores = words.next()?.parse().ok()?;
+        let forecast = match (words.next()?, words.next()?) {
+            ("-", "-") => None,
+            (memory, cores) => Some(Forecast { memory_mib: memory.parse().ok()?, centicores: cores.parse().ok()? }),
+        };
         let group = match words.next()? {
             "-" => None,
             group => Some(GroupKey(u32::from_str_radix(group, 16).ok()?)),
         };
-        Some(Self { memory_mib, centicores, group })
+        Some(Self { group, forecast })
     }
 }
 
 impl fmt::Display for Demand {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "needs {} {} ", self.memory_mib, self.centicores)?;
+        match self.forecast {
+            Some(Forecast { memory_mib, centicores }) => write!(f, "needs {memory_mib} {centicores} ")?,
+            None => f.write_str("needs - - ")?,
+        }
         match self.group {
             Some(group) => group.fmt(f),
             None => f.write_str("-"),

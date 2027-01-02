@@ -1,5 +1,6 @@
 //! The job log: one JSON line per run, appended once and never rewritten.
 
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
@@ -7,14 +8,14 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
-use crate::model::{Demand, GroupKey, HolderText, ResourceName, SlotIndex};
+use crate::model::{Forecast, GroupKey, HolderText, ResourceName, SlotIndex};
 use crate::policy::usage::{Span, WINDOW_SECONDS};
 use crate::sys;
 
 /// What usage reads first: over an hour of log at about 1,500 jobs an hour. A busier hour takes more.
 const USAGE_LOG_BYTES: u64 = 1 << 19;
 /// How far back any look goes: about ten days of a busy machine.
-const HISTORY_LOG_BYTES: u64 = 16 << 20;
+pub const HISTORY_LOG_BYTES: u64 = 16 << 20;
 /// Ten runs hold the largest one often enough: one run in twelve goes over a forecast of 1.25 times that.
 const RUNS_TO_FORECAST_BY: usize = 10;
 const FORECAST_FACTOR: f64 = 1.25;
@@ -182,7 +183,7 @@ impl UsageLog {
 
     /// A log that is missing or denied gives no spans: the waiter then goes by what it can see.
     pub fn spans(&mut self, now: f64) -> &[Span] {
-        let identity = std::fs::metadata(&self.path).ok().map(|log| (log.ino(), log.len()));
+        let identity = identity(&self.path);
         if identity.is_none() || identity != self.read_at {
             let text = tail_since(&self.path, now - WINDOW_SECONDS).unwrap_or_default();
             // The first line can be half a line, which then does not parse.
@@ -191,6 +192,11 @@ impl UsageLog {
         }
         &self.spans
     }
+}
+
+/// Changes whenever a job is logged or the log is replaced.
+fn identity(path: &Path) -> Option<(u64, u64)> {
+    std::fs::metadata(path).ok().map(|log| (log.ino(), log.len()))
 }
 
 /// How one logged run of a command went.
@@ -206,12 +212,39 @@ pub fn past_runs(path: &Path, key: &str, count: usize) -> Vec<PastRun> {
     let run = |row: &Value| {
         Some(PastRun { exit: row["exit"].as_i64()?, cut: row["cut"].as_bool()?, ran: row["ran"].as_f64()? })
     };
-    newest_rows(path, "key", key, count, run)
+    newest_rows(path, "key", key, count, HISTORY_LOG_BYTES, run)
+}
+
+/// Forecasts for groups that had no run yet, read again whenever a job ended.
+pub struct ForecastLog {
+    path: PathBuf,
+    read_at: Option<(u64, u64)>,
+    known: HashMap<GroupKey, Option<Forecast>>,
+}
+
+impl ForecastLog {
+    pub fn new(path: PathBuf) -> Self {
+        Self { path, read_at: None, known: HashMap::new() }
+    }
+
+    pub fn of(&mut self, groups: impl Iterator<Item = GroupKey>) -> HashMap<GroupKey, Forecast> {
+        let identity = identity(&self.path);
+        if identity != self.read_at {
+            self.known.retain(|_, forecast| forecast.is_some());
+            self.read_at = identity;
+        }
+        let known = |group| {
+            // Whoever came with such a job searched the whole log, so only the end can hold something new.
+            let forecast = self.known.entry(group).or_insert_with(|| forecast(&self.path, group, USAGE_LOG_BYTES));
+            Some((group, (*forecast)?))
+        };
+        groups.filter_map(known).collect()
+    }
 }
 
 /// What the next run of the group is expected to take, from its last ten. `None` until one of them ended well.
-pub fn forecast(path: &Path, group: GroupKey) -> Option<Demand> {
-    let runs = newest_rows(path, "group", &group.to_string(), RUNS_TO_FORECAST_BY, |row| {
+pub fn forecast(path: &Path, group: GroupKey, most_bytes: u64) -> Option<Forecast> {
+    let runs = newest_rows(path, "group", &group.to_string(), RUNS_TO_FORECAST_BY, most_bytes, |row| {
         let (peak, ran) = (row["peak"].as_f64()?, row["ran"].as_f64()?);
         let ended_well = row["exit"].as_i64()? == 0 && !row["cut"].as_bool()?;
         Some((peak, (ran > 0.0).then(|| row["cpu"].as_f64().unwrap_or(0.0) / ran), ended_well))
@@ -223,22 +256,28 @@ pub fn forecast(path: &Path, group: GroupKey) -> Option<Demand> {
     let mut cores: Vec<f64> = runs.iter().filter_map(|(_, cores, _)| *cores).collect();
     cores.sort_by(f64::total_cmp);
     let cores = if cores.is_empty() { 1.0 } else { median(&cores) };
-    Some(Demand {
+    Some(Forecast {
         memory_mib: (peak * FORECAST_FACTOR).ceil().max(LEAST_FORECAST_MIB) as u32,
         centicores: (cores * 100.0).ceil().max(LEAST_FORECAST_CENTICORES) as u32,
-        group: Some(group),
     })
 }
 
 /// The newest `count` complete rows whose `field` is `value`, newest first, as far as `read` accepts them.
-fn newest_rows<T>(path: &Path, field: &str, value: &str, count: usize, read: impl Fn(&Value) -> Option<T>) -> Vec<T> {
+fn newest_rows<T>(
+    path: &Path,
+    field: &str,
+    value: &str,
+    count: usize,
+    most_bytes: u64,
+    read: impl Fn(&Value) -> Option<T>,
+) -> Vec<T> {
     if value.is_empty() {
         return Vec::new();
     }
     let mut bytes = USAGE_LOG_BYTES;
     loop {
         let text = tail(path, bytes).unwrap_or_default();
-        let is_all = (text.len() as u64) < bytes || bytes >= HISTORY_LOG_BYTES;
+        let is_all = (text.len() as u64) < bytes || bytes >= most_bytes;
         let found = newest_rows_in(&String::from_utf8_lossy(&text), field, value, count, &read);
         // The newest rows are near the end of the log, so most looks stop here.
         if is_all || found.len() >= count {
@@ -461,7 +500,7 @@ mod tests {
             let row = Row { group: &group, peak_tree_mb: peak, cpu_seconds, ran: 10.0, exit, ..Row::default() };
             append(&path, &row.encode(0.0)).unwrap();
         };
-        let forecast_now = || forecast(&path, group).map(|demand| (demand.memory_mib, demand.centicores));
+        let forecast_now = || forecast(&path, group, HISTORY_LOG_BYTES).map(|next| (next.memory_mib, next.centicores));
         assert_eq!(forecast_now(), None);
         add(group, 800.0, 15.0, 1);
         assert_eq!(forecast_now(), None, "a run that failed can have stopped early");
@@ -474,6 +513,11 @@ mod tests {
         );
         (0..10).for_each(|_| add(group, 40.0, 0.1, 0));
         assert_eq!(forecast_now(), Some((128, 25)), "the large one is too long ago, and no job counts as nothing");
+        let new = GroupKey(0xabcf);
+        let mut log = ForecastLog::new(path.clone());
+        assert_eq!(log.of([new].into_iter()).len(), 0);
+        add(new, 400.0, 5.0, 0);
+        assert_eq!(log.of([new].into_iter())[&new].memory_mib, 500, "a job that waits learns from one that ended");
         std::fs::remove_dir_all(&directory).unwrap();
     }
 

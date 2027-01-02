@@ -15,8 +15,7 @@ use heavy::config::{Layout, Policy, Ramp, Rank, Thresholds};
 use heavy::model::{DirKey, JobId, Lane, ResourceName, SlotIndex, SlotNeed, StartId, TicketName};
 use heavy::policy::usage::{Span, seconds_per_directory};
 use heavy::policy::{
-    Decision, Machine, QueueView, ResourceView, SlotState, TicketStep, TicketView, View, Waiter, decide, gate, room,
-    turn,
+    Decision, Machine, QueueView, ResourceView, SlotState, TicketStep, TicketView, View, Waiter, decide, gate, turn,
 };
 
 const TICK: Duration = Duration::from_millis(50);
@@ -422,7 +421,7 @@ fn actor(random: &mut Random, number: u32, mixed: bool, arrivals_end: Duration, 
             resource_ticket: None,
             lane_ticket: None,
             seen: BTreeMap::new(),
-            demand: room::unknown(0),
+            demand: Default::default(),
             is_near: true,
         },
         published: 0,
