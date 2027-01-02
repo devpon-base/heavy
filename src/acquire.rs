@@ -50,6 +50,8 @@ impl Drop for Held {
 
 pub struct Acquired {
     pub held: Held,
+    /// For the user of a job that waited. To be told once no lock is held that others need soon: stderr can block.
+    pub news: Option<String>,
     pub turn: Turn,
     /// Seconds an overloaded machine kept a free slot closed to this job.
     pub held_seconds: f64,
@@ -153,9 +155,7 @@ pub fn acquire(store: &Store, policy: &Policy, want: &Want) -> io::Result<Acquir
             Decision::Try { loan, slots, turn } => {
                 let taken = take(store, policy, &me, &mut observer, lender.filter(|_| loan), &slots, turn);
                 if let Some((held, turn)) = taken.or_else(|error| trouble.note(error).map(|()| None))? {
-                    if told {
-                        say(&got_message(&held, waited_since.elapsed()));
-                    }
+                    let news = told.then(|| got_message(&held, waited_since.elapsed()));
                     let turn = match &held.grant {
                         Some(grant)
                             if me
@@ -167,7 +167,7 @@ pub fn acquire(store: &Store, policy: &Policy, want: &Want) -> io::Result<Acquir
                         }
                         _ => turn,
                     };
-                    return Ok(Acquired { held, turn, held_seconds, machine: view.machine });
+                    return Ok(Acquired { held, news, turn, held_seconds, machine: view.machine });
                 }
                 if want.slot != SlotNeed::Shared && lane_ticket.is_none() {
                     publish(&mut me, &mut lane_ticket).or_else(|error| trouble.note(error))?;

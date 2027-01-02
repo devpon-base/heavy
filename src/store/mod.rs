@@ -194,6 +194,11 @@ pub fn write_holder(lock: &File, text: &str) -> io::Result<Option<HolderText>> {
     Ok(HolderText::parse(&left))
 }
 
+/// Writes over the holder's own text with one of the same length, so nobody finds the slot without a name meanwhile.
+pub fn rewrite_holder(lock: &File, text: &str) {
+    let _ = lock.write_all_at(text.as_bytes(), 0);
+}
+
 /// Notes the start of a job in an extra slot, under the lock of `extras_path`. The text has one length, so a
 /// reader never sees part of an older, longer one.
 pub fn write_extra_start(lock: &File, start_ns: u64) {

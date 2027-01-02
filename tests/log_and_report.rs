@@ -4,7 +4,7 @@ mod common;
 
 use std::time::Instant;
 
-use common::{HOLD, Limiter};
+use common::{HOLD, Limiter, wait_until};
 
 #[test]
 fn the_log_times_a_job() {
@@ -40,6 +40,21 @@ fn the_log_has_the_memory_of_all_processes_of_a_job_together() {
     let [[rss, peak]] = &limiter.log(["rss", "peak"])[..] else { panic!("one job is logged") };
     let (rss, peak) = (rss.parse::<f64>().unwrap(), peak.parse::<f64>().unwrap());
     assert!(peak > 110.0 && peak > 1.5 * rss, "the largest process used {rss} MB, and all of them {peak} MB");
+}
+
+#[test]
+fn a_job_says_when_the_peak_of_its_memory_is_over() {
+    let limiter = Limiter::new(1);
+    let uses_memory = "head -c 200000000 /dev/zero | tr '\\0' x | tail -n 1 | (sleep 1.5; cat > /dev/null)";
+    limiter.sh(uses_memory).expect_exit(0);
+    let mut job = limiter.sh(&format!("{uses_memory}; touch used; {HOLD}")).until_released().start();
+    let slot = || std::fs::read_to_string(limiter.directory().join("slot-0.lock")).unwrap();
+    limiter.wait_for_file("used");
+    assert!(slot().contains(" before\n"), "it is not older than the last run was at its peak: {}", slot());
+    wait_until("the job says it", || slot().contains(" passed\n"));
+    job.release();
+    job.expect_exit(0);
+    assert_eq!(slot(), "");
 }
 
 #[test]

@@ -20,7 +20,7 @@ use crate::model::{
 };
 use crate::place::{self, HELD_ENV, Inherited, LENDER_ENV, RESOURCES_ENV};
 use crate::policy::SlotState;
-use crate::store::{Store, epoch_seconds, write_holder};
+use crate::store::{Store, epoch_seconds, rewrite_holder, write_holder};
 use crate::sys::{self, Exit};
 
 const STOP_GRACE: Duration = Duration::from_secs(10);
@@ -59,7 +59,7 @@ pub fn run(context: &Context, request: &Request) -> i32 {
     let key =
         context.directory.map(|directory| classify::command_key(directory, &request.argv, context.files).to_string());
     let group = context.directory.map(|directory| classify::group_key(directory, &request.program, context.files));
-    let mut known_demand = None;
+    let mut known = None;
     let mut first = true;
     loop {
         let (slot, wait_for, may_wait) = match Plan::of(&request.needs, &nesting) {
@@ -76,12 +76,11 @@ pub fn run(context: &Context, request: &Request) -> i32 {
             lane = Lane::Short;
         }
         first = false;
-        let demand = *known_demand.get_or_insert_with(|| {
+        let (demand, grows_for) = *known.get_or_insert_with(|| {
             let log = context.store.log_path();
-            Demand {
-                group,
-                forecast: group.and_then(|group| journal::forecast(&log, group, journal::HISTORY_LOG_BYTES)),
-            }
+            let known = group.and_then(|group| journal::forecast(&log, group, journal::HISTORY_LOG_BYTES));
+            let (forecast, grows_for) = known.unzip();
+            (Demand { group, forecast, is_past_peak: false }, grows_for)
         });
         let job = Job {
             context,
@@ -89,6 +88,7 @@ pub fn run(context: &Context, request: &Request) -> i32 {
             lane,
             key: key.as_deref().unwrap_or(""),
             demand,
+            grows_for,
             nesting: &nesting,
             slot,
             wait_for: &wait_for,
@@ -157,6 +157,8 @@ struct Job<'a> {
     lane: Lane,
     key: &'a str,
     demand: Demand,
+    /// The age by which each of the last runs was done with much memory.
+    grows_for: Option<Duration>,
     nesting: &'a Nesting,
     slot: SlotNeed,
     wait_for: &'a BTreeSet<ResourceName>,
@@ -176,7 +178,7 @@ impl Job<'_> {
             tree_hidden: self.nesting.tree_hidden,
             demand: self.demand,
         };
-        let Acquired { mut held, turn, held_seconds, machine } = match acquire(store, &config.policy, &want) {
+        let Acquired { mut held, news, turn, held_seconds, machine } = match acquire(store, &config.policy, &want) {
             Ok(acquired) => acquired,
             Err(error) if error.kind() == ErrorKind::WouldBlock => {
                 say(&error.to_string());
@@ -194,17 +196,15 @@ impl Job<'_> {
         let (started, started_epoch, start_ns) = (Instant::now(), epoch_seconds(), now_ns());
         let me = sys::own_pid();
         let directory = request.directory_name.to_string_lossy();
-        let text = HolderText::format(
-            me,
-            &sys::clock_text(),
-            &directory,
-            &classify::lossy_words(&request.argv).join(" "),
-            start_ns,
-            Some(self.demand),
-        );
+        let (clock, words) = (sys::clock_text(), classify::lossy_words(&request.argv).join(" "));
+        let text_with = |demand| HolderText::format(me, &clock, &directory, &words, start_ns, Some(demand));
+        let text = text_with(self.demand);
         self.name_the_holder(&held, &text, started_epoch);
         if let Some(grant) = &mut held.grant {
             grant.starting = None;
+        }
+        if let Some(news) = news {
+            say(&news);
         }
         let beside = store
             .layout
@@ -252,7 +252,14 @@ impl Job<'_> {
             let _ = sender.send(sys::wait_for_exit(child));
         }
         // A job can end just after the limit passed, and then it must not start again.
-        let (in_time, memory) = measure_until(&exits, child, started, limit);
+        let mut may_peak = held.grant.is_some();
+        let (in_time, memory) = measure_until(&exits, child, started, limit, |memory, age| {
+            if may_peak && self.is_past_peak(memory, age) {
+                may_peak = false;
+                let text = text_with(Demand { is_past_peak: true, ..self.demand });
+                held.grant.iter().for_each(|grant| rewrite_holder(&grant.lock, &text));
+            }
+        });
         let (exit, cut, stopped_whole_tree) = match in_time.or_else(|| exits.try_recv().ok()) {
             Some(exit) => (ended(Some(exit)), false, true),
             None => stop_tree(child, &exits),
@@ -323,6 +330,14 @@ impl Job<'_> {
         }
     }
 
+    /// Whether the job used nearly what its largest recent run did, and is so old that it will not do so again.
+    fn is_past_peak(&self, memory: &MemoryUse, age: Duration) -> bool {
+        let (Some(forecast), Some(grows_for)) = (self.demand.forecast, self.grows_for) else { return false };
+        let largest_mib = f64::from(forecast.memory_mib) / journal::FORECAST_FACTOR;
+        let peak_mib = memory.peak_bytes as f64 / 1_048_576.0;
+        peak_mib >= largest_mib * NEAR_PEAK && age > grows_for.saturating_mul(PAST_PEAK_FACTOR)
+    }
+
     /// Writes this job's text into each lock it holds. Text left in the slot is of a job whose `heavy` was
     /// killed before it could log, so that job gets its log line here.
     fn name_the_holder(&self, held: &Held, text: &str, now: f64) {
@@ -347,6 +362,8 @@ impl Job<'_> {
 
 /// A reading of at least this share of the peak counts as nearly the peak.
 const NEAR_PEAK: f64 = 0.8;
+/// How many times longer than before a job may take to its last peak: the running jobs may expect twice the cores.
+const PAST_PEAK_FACTOR: u32 = 2;
 
 #[derive(Default)]
 struct MemoryUse {
@@ -371,6 +388,7 @@ fn measure_until(
     child: Pid,
     started: Instant,
     limit: Option<Duration>,
+    mut on_look: impl FnMut(&MemoryUse, Duration),
 ) -> (Option<std::io::Result<Exit>>, MemoryUse) {
     let mut memory = MemoryUse::default();
     let mut looks = MEASURE_AFTER.into_iter();
@@ -383,6 +401,7 @@ fn measure_until(
             Err(_) => {}
         }
         memory.add(sys::tree_memory(&[child]).values().map(|tree| tree.all_bytes).sum(), started.elapsed());
+        on_look(&memory, started.elapsed());
         next = looks.next().unwrap_or(started.elapsed() + MEASURE_AFTER[2]);
     }
 }

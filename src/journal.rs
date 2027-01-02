@@ -5,6 +5,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 
@@ -18,7 +19,7 @@ const USAGE_LOG_BYTES: u64 = 1 << 19;
 pub const HISTORY_LOG_BYTES: u64 = 16 << 20;
 /// Ten runs hold the largest one often enough: one run in twelve goes over a forecast of 1.25 times that.
 const RUNS_TO_FORECAST_BY: usize = 10;
-const FORECAST_FACTOR: f64 = 1.25;
+pub const FORECAST_FACTOR: f64 = 1.25;
 const LEAST_FORECAST_MIB: f64 = 128.0;
 const LEAST_FORECAST_CENTICORES: f64 = 25.0;
 const NAME_BYTES: usize = 32;
@@ -238,15 +239,17 @@ impl ForecastLog {
         }
         let known = |group| {
             // Whoever came with such a job searched the whole log, so only the end can hold something new.
-            let forecast = self.known.entry(group).or_insert_with(|| forecast(&self.path, group, USAGE_LOG_BYTES));
+            let read = || Some(forecast(&self.path, group, USAGE_LOG_BYTES)?.0);
+            let forecast = self.known.entry(group).or_insert_with(read);
             Some((group, (*forecast)?))
         };
         groups.filter_map(known).collect()
     }
 }
 
-/// What the next run of the group is expected to take, from its last ten. `None` until one of them ended well.
-pub fn forecast(path: &Path, group: GroupKey, most_bytes: u64) -> Option<Forecast> {
+/// What the next run of the group is expected to take, from its last ten, and the age by which each of them was
+/// done with much memory. `None` until one of them ended well.
+pub fn forecast(path: &Path, group: GroupKey, most_bytes: u64) -> Option<(Forecast, Duration)> {
     let runs = newest_rows(path, "group", &group.to_string(), RUNS_TO_FORECAST_BY, most_bytes, |row| {
         let (peak, ran) = (row["peak"].as_f64()?, row["ran"].as_f64()?);
         let ended_well = row["exit"].as_i64()? == 0 && !row["cut"].as_bool()?;
@@ -261,11 +264,11 @@ pub fn forecast(path: &Path, group: GroupKey, most_bytes: u64) -> Option<Forecas
     cores.sort_by(f64::total_cmp);
     let cores = if cores.is_empty() { 1.0 } else { median(&cores) };
     let grew_for = runs.iter().map(|(.., grew_for)| *grew_for).fold(0.0, f64::max);
-    Some(Forecast {
-        grows_seconds: grew_for.ceil() as u32,
+    let forecast = Forecast {
         memory_mib: (peak * FORECAST_FACTOR).ceil().max(LEAST_FORECAST_MIB) as u32,
         centicores: (cores * 100.0).ceil().max(LEAST_FORECAST_CENTICORES) as u32,
-    })
+    };
+    Some((forecast, Duration::try_from_secs_f64(grew_for).unwrap_or(Duration::MAX)))
 }
 
 /// The newest `count` complete rows whose `field` is `value`, newest first, as far as `read` accepts them.
@@ -506,7 +509,8 @@ mod tests {
             let row = Row { group: &group, peak_tree_mb: peak, cpu_seconds, ran: 10.0, exit, ..Row::default() };
             append(&path, &row.encode(0.0)).unwrap();
         };
-        let forecast_now = || forecast(&path, group, HISTORY_LOG_BYTES).map(|next| (next.memory_mib, next.centicores));
+        let forecast_now =
+            || forecast(&path, group, HISTORY_LOG_BYTES).map(|(next, _)| (next.memory_mib, next.centicores));
         assert_eq!(forecast_now(), None);
         add(group, 800.0, 15.0, 1);
         assert_eq!(forecast_now(), None, "a run that failed can have stopped early");
@@ -524,7 +528,7 @@ mod tests {
         for grew_for in [12.5, 30.0, 4.0] {
             append(&path, &row(grew_for).encode(0.0)).unwrap();
         }
-        assert_eq!(forecast(&path, GroupKey(0xabd0), HISTORY_LOG_BYTES).unwrap().grows_seconds, 30);
+        assert_eq!(forecast(&path, GroupKey(0xabd0), HISTORY_LOG_BYTES).unwrap().1, Duration::from_secs(30));
         let mut log = ForecastLog::new(path.clone());
         assert_eq!(log.of([new].into_iter()).len(), 0);
         add(new, 400.0, 5.0, 0);

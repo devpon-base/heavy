@@ -17,9 +17,6 @@ const SPIN_UP_SECONDS: f64 = 0.5;
 /// Less and less is expected of a running job that no run is known of. After this long it counts as what it uses.
 const UNKNOWN_SECONDS: f64 = 60.0;
 const CLOCK_CORRECTION: f64 = 60.0;
-/// A job is past its peak once it is a quarter older than any recent run was when it last used much memory.
-const PAST_PEAK_FACTOR: f64 = 1.25;
-const PAST_PEAK_SECONDS: f64 = 5.0;
 /// Some jobs of many cores take a while to use them, and until then the cores look idle. So all jobs together are
 /// expected to use at most this many times the cores there are.
 const MOST_CORES_EXPECTED: f64 = 2.0;
@@ -71,7 +68,7 @@ impl Room {
         demand.forecast.or_else(learned).unwrap_or_else(|| {
             let still_to_come = (1.0 - age / UNKNOWN_SECONDS).max(0.0);
             let bytes = UNKNOWN_MEMORY.min(self.memory_bytes / 4) as f64 * still_to_come;
-            Forecast { memory_mib: (bytes / MIB as f64) as u32, centicores: 100, grows_seconds: u32::MAX }
+            Forecast { memory_mib: (bytes / MIB as f64) as u32, centicores: 100 }
         })
     }
 }
@@ -112,8 +109,7 @@ pub fn fits(view: &View, room: &Room) -> bool {
         (u64::from(forecast.memory_mib) * MIB).max(most + most / 4)
     };
     let still_to_come = |job: &Running| {
-        let is_past_peak = job.age > f64::from(job.forecast.grows_seconds) * PAST_PEAK_FACTOR + PAST_PEAK_SECONDS;
-        let most = if is_past_peak { job.footprint.all_bytes } else { need(job.group, job.forecast) };
+        let most = if job.is_past_peak { job.footprint.all_bytes } else { need(job.group, job.forecast) };
         most.saturating_sub(job.footprint.resident_bytes)
     };
     let promised: u64 = busy.iter().map(still_to_come).sum();
@@ -125,6 +121,7 @@ struct Running {
     forecast: Forecast,
     footprint: Memory,
     age: f64,
+    is_past_peak: bool,
 }
 
 fn running(view: &View, room: &Room, slot: usize, state: &SlotState) -> Option<Running> {
@@ -148,6 +145,7 @@ fn running(view: &View, room: &Room, slot: usize, state: &SlotState) -> Option<R
         forecast,
         footprint: room.footprints.get(slot).copied().unwrap_or_default(),
         age,
+        is_past_peak: demand.is_past_peak,
     })
 }
 
@@ -164,7 +162,8 @@ mod tests {
     const GUEST: u64 = 6144 * MIB;
 
     fn demand(memory_mib: u32, centicores: u32, group: u32) -> Demand {
-        Demand { group: Some(GroupKey(group)), forecast: Some(Forecast { memory_mib, centicores, grows_seconds: 600 }) }
+        let forecast = Some(Forecast { memory_mib, centicores });
+        Demand { group: Some(GroupKey(group)), forecast, is_past_peak: false }
     }
 
     fn busy(age: f64, demand: Option<Demand>) -> SlotState {
@@ -273,20 +272,22 @@ mod tests {
 
     #[test]
     fn the_first_run_that_ends_tells_about_all_copies() {
-        let new = Demand { group: Some(GroupKey(3)), forecast: None };
+        let new = Demand { group: Some(GroupKey(3)), ..Demand::default() };
         let (view, mut room) = look(new, 2600, 4.0, &[(5.0, Some(new), 80); 4]);
         assert!(!fits(&view, &room), "five unknown jobs could take 7680 MiB");
-        room.learned.insert(GroupKey(3), Forecast { memory_mib: 128, centicores: 25, grows_seconds: 600 });
+        room.learned.insert(GroupKey(3), Forecast { memory_mib: 128, centicores: 25 });
         assert!(fits(&view, &room));
     }
 
     #[test]
     fn a_job_past_its_peak_gives_back_what_it_no_longer_needs() {
-        let forecast = Some(Forecast { memory_mib: 4000, centicores: 25, grows_seconds: 60 });
-        let build = Demand { group: None, forecast };
+        let build = demand(4000, 25, 2);
         let small = demand(128, 25, 1);
-        assert!(!with(small, 4000, 4.0, &[(79.0, Some(build), 300)]), "3700 MiB may still come");
-        assert!(with(small, 4000, 4.0, &[(81.0, Some(build), 300)]));
+        assert!(
+            !with(small, 4000, 4.0, &[(1e6, Some(build), 300)]),
+            "its age tells nothing, and 3700 MiB may still come"
+        );
+        assert!(with(small, 4000, 4.0, &[(80.0, Some(Demand { is_past_peak: true, ..build }), 300)]));
     }
 
     #[test]

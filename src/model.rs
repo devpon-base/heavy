@@ -64,8 +64,6 @@ pub struct Forecast {
     pub memory_mib: u32,
     /// Hundredths of a core.
     pub centicores: u32,
-    /// The age at which it last used nearly as much memory as it ever does.
-    pub grows_seconds: u32,
 }
 
 impl Forecast {
@@ -81,47 +79,47 @@ pub struct Demand {
     pub group: Option<GroupKey>,
     /// `None` when no run was known when it came.
     pub forecast: Option<Forecast>,
+    /// Whether the job used the memory of its forecast and is done with it. Only its own `heavy` can tell: others know
+    /// neither how long the machine slept nor how much slower it ran this time.
+    pub is_past_peak: bool,
 }
 
 impl Demand {
     /// ```
     /// use heavy::model::{Demand, Forecast, GroupKey};
-    /// let forecast = Forecast { memory_mib: 640, centicores: 150, grows_seconds: 90 };
-    /// let known = Demand { group: Some(GroupKey(7)), forecast: Some(forecast) };
-    /// assert_eq!(known.to_string(), "needs 640 150 90 00000007");
+    /// let forecast = Forecast { memory_mib: 640, centicores: 150 };
+    /// let known = Demand { group: Some(GroupKey(7)), forecast: Some(forecast), is_past_peak: false };
+    /// assert_eq!(known.to_string(), "needs 640 150 00000007 before");
     /// assert_eq!(Demand::parse(&known.to_string()), Some(known));
-    /// assert_eq!(Demand::parse("needs - - - -"), Some(Demand::default()));
+    /// assert_eq!(Demand::parse("needs 640 150 00000007 passed"), Some(Demand { is_past_peak: true, ..known }));
+    /// assert_eq!(Demand::parse("needs - - - before"), Some(Demand::default()));
     /// ```
     pub fn parse(line: &str) -> Option<Self> {
         let mut words = line.strip_prefix("needs ")?.split(' ');
-        let forecast = match (words.next()?, words.next()?, words.next()?) {
-            ("-", "-", "-") => None,
-            (memory, cores, grows) => Some(Forecast {
-                memory_mib: memory.parse().ok()?,
-                centicores: cores.parse().ok()?,
-                grows_seconds: grows.parse().ok()?,
-            }),
+        let forecast = match (words.next()?, words.next()?) {
+            ("-", "-") => None,
+            (memory, cores) => Some(Forecast { memory_mib: memory.parse().ok()?, centicores: cores.parse().ok()? }),
         };
         let group = match words.next()? {
             "-" => None,
             group => Some(GroupKey(u32::from_str_radix(group, 16).ok()?)),
         };
-        Some(Self { group, forecast })
+        Some(Self { group, forecast, is_past_peak: words.next()? == "passed" })
     }
 }
 
 impl fmt::Display for Demand {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.forecast {
-            Some(Forecast { memory_mib, centicores, grows_seconds }) => {
-                write!(f, "needs {memory_mib} {centicores} {grows_seconds} ")?;
-            }
-            None => f.write_str("needs - - - ")?,
+            Some(Forecast { memory_mib, centicores }) => write!(f, "needs {memory_mib} {centicores} ")?,
+            None => f.write_str("needs - - ")?,
         }
         match self.group {
-            Some(group) => group.fmt(f),
-            None => f.write_str("-"),
+            Some(group) => group.fmt(f)?,
+            None => f.write_str("-")?,
         }
+        // Words of one length, so the second can be written over the first while others read.
+        f.write_str(if self.is_past_peak { " passed" } else { " before" })
     }
 }
 
