@@ -52,9 +52,9 @@ Needs Rust 1.85 or newer, on macOS or Linux.
 ## Use
 
 ```sh
-heavy go test ./...                          # wait for a slot, then run
-heavy --short tsc --noEmit                   # at most two minutes, and safe to start twice
-heavy --resource staging-db ./e2e.sh         # also wait until no other job uses staging-db
+heavy go test ./...                   # wait for a slot, then run
+heavy --short tsc --noEmit            # at most two minutes, and safe to start twice
+heavy --resource staging-db ./e2e.sh  # also wait until no other job uses staging-db
 ```
 
 See what is going on:
