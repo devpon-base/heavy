@@ -103,15 +103,12 @@ impl<'a> Observer<'a> {
             SlotNeed::Shared => None,
             SlotNeed::OwnOrLoan(_) => Some([Depth::Live; 2]),
             SlotNeed::Own => {
-                let goes_by_use = me.lane == Lane::Normal && layout.slots > 1;
                 let is_free = |slot: SlotIndex| view.slots[usize::from(slot.0)] == SlotState::Free;
-                let may_start = layout.of(me.lane).into_iter().any(is_free)
-                    || (layout.extra().any(is_free) && gate::has_room(&view, self.policy));
-                let mine = match (goes_by_use, may_start) {
-                    (true, true) => Depth::Live,
-                    (true, false) => Depth::Names,
-                    (false, _) => Depth::Head,
-                };
+                // A short job may spill into the normal slots.
+                let base_is_free = layout.of(me.lane).into_iter().any(is_free)
+                    || (me.lane == Lane::Short && layout.normal().any(is_free));
+                let may_start = base_is_free || (layout.extra().any(is_free) && gate::has_room(&view, self.policy));
+                let mine = if may_start { Depth::Live } else { Depth::Names };
                 Some(Lane::BOTH.map(
                     |lane| {
                         if layout.queue_of(lane) == layout.queue_of(me.lane) { mine } else { Depth::Head }

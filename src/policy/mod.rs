@@ -10,7 +10,7 @@ pub mod gate;
 pub mod turn;
 pub mod usage;
 
-pub use decide::decide;
+pub use decide::{decide, pause_behind};
 
 /// One look at the directory and the machine. It is stale the moment it is built.
 #[derive(Clone, Debug)]
@@ -47,7 +47,7 @@ pub enum SlotState {
 /// The tickets of live waiters that are not suspended, oldest first.
 ///
 /// The list is complete whenever a slot is free that the waiter may use. Otherwise it may stop after the first ticket, or
-/// hold later tickets whose owners were not checked: it then only sets the pace of the next look.
+/// hold later tickets whose owners were not checked: it then only sets when the next look comes.
 #[derive(Clone, Debug, PartialEq)]
 pub enum QueueView {
     Listed(Vec<TicketView>),
@@ -121,22 +121,12 @@ pub struct Waiter {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Decision {
     Wait {
-        pace: Pace,
+        /// How long until the next look.
+        pause: Duration,
         lane_ticket: TicketStep,
     },
     /// Lock every resource waited for, then the loan, then the first of `slots` that is free, or nothing at all.
-    Try {
-        loan: bool,
-        slots: Vec<SlotIndex>,
-        turn: Turn,
-    },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Pace {
-    /// This waiter is next in turn, so it looks again at once.
-    Fast,
-    Slow,
+    Try { loan: bool, slots: Vec<SlotIndex>, turn: Turn },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

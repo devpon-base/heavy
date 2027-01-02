@@ -191,6 +191,16 @@ fn a_check_that_failed_or_ran_long_stays_in_the_normal_lane() {
 }
 
 #[test]
+fn a_check_that_ran_long_lately_stays_in_the_normal_lane() {
+    let limiter = with_go(2, r#"[ -e "$ROOT/fast" ] || sleep 1.5; exit 0"#).short_limit("2");
+    let check = || limiter.heavy(&["go", "test", "./a"]).expect_exit(0);
+    check();
+    limiter.touch("fast");
+    (0..6).for_each(|_| drop(check()));
+    assert_eq!(lanes(&limiter), ["normal", "normal", "normal", "normal", "normal", "normal", "short"]);
+}
+
+#[test]
 fn only_a_check_that_is_safe_to_start_twice_goes_to_the_short_lane_unasked() {
     let limiter = with_go(2, "exit 0");
     let launches: [fn(&Limiter) -> Launch; 6] = [

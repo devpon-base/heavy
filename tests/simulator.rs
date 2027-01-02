@@ -15,8 +15,7 @@ use heavy::config::{Layout, Policy, Ramp, Rank, Thresholds};
 use heavy::model::{DirKey, JobId, Lane, ResourceName, SlotIndex, SlotNeed, StartId, TicketName};
 use heavy::policy::usage::{Span, seconds_per_directory};
 use heavy::policy::{
-    Decision, Machine, Pace, QueueView, ResourceView, SlotState, TicketStep, TicketView, View, Waiter, decide, gate,
-    turn,
+    Decision, Machine, QueueView, ResourceView, SlotState, TicketStep, TicketView, View, Waiter, decide, gate, turn,
 };
 
 const TICK: Duration = Duration::from_millis(50);
@@ -202,8 +201,8 @@ impl World {
                 actor.next_look = view.now + TICK;
                 Step::Take { slots }
             }
-            Decision::Wait { pace, lane_ticket } => {
-                actor.next_look = view.now + if pace == Pace::Fast { TICK } else { SLOW_LOOK };
+            Decision::Wait { pause, lane_ticket } => {
+                actor.next_look = view.now + pause;
                 match lane_ticket {
                     TicketStep::Keep => Step::Nothing,
                     TicketStep::Publish => Step::Publish,

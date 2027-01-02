@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use crate::acquire::{Acquired, Held, Want, acquire, now_ns};
 use crate::classify::{self, Files};
 use crate::config::Config;
-use crate::journal::{self, Row};
+use crate::journal::{self, PastRun, Row};
 use crate::message::say;
 use crate::model::{
     DirKey, HeldBy, HolderText, JobId, Lane, Nesting, Pid, Place, Plan, Request, ResourceName, SlotNeed, StartId,
@@ -28,6 +28,8 @@ pub const NOT_FOUND: i32 = 127;
 pub const CANNOT_EXECUTE: i32 = 126;
 pub const CANNOT_QUEUE: i32 = 125;
 pub const CUT_FOR_GOOD: i32 = 124;
+/// A stopped check costs the whole limit, so one long run among the last few keeps a command out of the short lane.
+const RUNS_TO_JUDGE_BY: usize = 5;
 
 pub struct Context<'a> {
     pub config: &'a Config,
@@ -65,7 +67,7 @@ pub fn run(context: &Context, request: &Request) -> i32 {
             && slot != SlotNeed::Shared
             && is_known_short(context, request, key.as_deref(), &nesting)
         {
-            say("its last run was short, so it goes to the short lane");
+            say("its last runs were short, so it goes to the short lane");
             lane = Lane::Short;
         }
         first = false;
@@ -127,10 +129,13 @@ fn is_known_short(context: &Context, request: &Request, key: Option<&str>, nesti
             && !sys::stdin_reads_once()
             && !nesting.tree_hidden
             && !sys::all_pids().is_empty();
-    // Half the limit leaves room for a busier machine than at the last run.
-    can_start_again
-        && journal::last_run(&context.store.log_path(), key)
-            .is_some_and(|last| last.exit == 0 && !last.cut && last.ran <= context.config.short_seconds / 2.0)
+    if !can_start_again {
+        return false;
+    }
+    // Half the limit leaves room for a busier machine than at the runs before.
+    let was_short = |run: &PastRun| !run.cut && run.ran <= context.config.short_seconds / 2.0;
+    let runs = journal::past_runs(&context.store.log_path(), key, RUNS_TO_JUDGE_BY);
+    runs.first().is_some_and(|last| last.exit == 0) && runs.iter().all(was_short)
 }
 
 struct Job<'a> {

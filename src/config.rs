@@ -113,7 +113,7 @@ pub struct Restartable {
 pub struct Config {
     pub policy: Policy,
     pub short_seconds: f64,
-    /// Whether a restartable check whose last run was short goes to the short lane unasked.
+    /// Whether a restartable check whose last runs were short goes to the short lane unasked.
     pub auto_short: bool,
     pub wrappers: Vec<String>,
     /// With a variable of such a name set, a test can write to a database that outlives it.

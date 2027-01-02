@@ -181,23 +181,23 @@ impl UsageLog {
     }
 }
 
-/// How the newest logged run of a command went.
+/// How one logged run of a command went.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct LastRun {
+pub struct PastRun {
     pub exit: i64,
     pub cut: bool,
     pub ran: f64,
 }
 
-/// The newest row of the command `key`, when it is complete.
-pub fn last_run(path: &Path, key: &str) -> Option<LastRun> {
-    let text = tail(path, HISTORY_LOG_BYTES).ok()?;
+/// The newest `count` runs of the command `key`, newest first. A row that is not complete is no run.
+pub fn past_runs(path: &Path, key: &str, count: usize) -> Vec<PastRun> {
+    let text = tail(path, HISTORY_LOG_BYTES).unwrap_or_default();
     let has_key = |line: &&[u8]| !key.is_empty() && line.windows(key.len()).any(|window| window == key.as_bytes());
-    let row = text.split(|byte| *byte == b'\n').rev().filter(has_key).find_map(|line| {
-        let row: Value = serde_json::from_slice(line).ok()?;
-        (row.get("key")?.as_str()? == key).then_some(row)
-    })?;
-    Some(LastRun { exit: row.get("exit")?.as_i64()?, cut: row.get("cut")?.as_bool()?, ran: row.get("ran")?.as_f64()? })
+    let run = |line: &[u8]| {
+        let row: Value = serde_json::from_slice(line).ok().filter(|row: &Value| row["key"] == key)?;
+        Some(PastRun { exit: row["exit"].as_i64()?, cut: row["cut"].as_bool()?, ran: row["ran"].as_f64()? })
+    };
+    text.split(|byte| *byte == b'\n').rev().filter(has_key).filter_map(run).take(count).collect()
 }
 
 fn median(sorted: &[f64]) -> f64 {
@@ -384,11 +384,11 @@ mod tests {
     }
 
     #[test]
-    fn the_last_run_of_a_command_is_its_newest_complete_row() {
+    fn the_past_runs_of_a_command_are_its_newest_complete_rows() {
         let directory = std::env::temp_dir().join(format!("heavy-journal-{}", std::process::id()));
         std::fs::create_dir_all(&directory).unwrap();
         let path = directory.join("log.jsonl");
-        assert_eq!(last_run(&path, "aaaaaaaa"), None);
+        assert_eq!(past_runs(&path, "aaaaaaaa", 5), []);
         for line in [
             r#"{"key": "aaaaaaaa", "exit": 1, "cut": false, "ran": 5}"#,
             r#"{"key": "bbbbbbbb", "exit": 0, "cut": true, "ran": 9, "dir": "aaaaaaaa"}"#,
@@ -397,9 +397,11 @@ mod tests {
         ] {
             append(&path, line).unwrap();
         }
-        assert_eq!(last_run(&path, "aaaaaaaa"), Some(LastRun { exit: 0, cut: false, ran: 7.5 }));
-        assert_eq!(last_run(&path, "bbbbbbbb"), Some(LastRun { exit: 0, cut: true, ran: 9.0 }));
-        assert_eq!(last_run(&path, "cccccccc"), None);
+        let (newest, oldest) = (PastRun { exit: 0, cut: false, ran: 7.5 }, PastRun { exit: 1, cut: false, ran: 5.0 });
+        assert_eq!(past_runs(&path, "aaaaaaaa", 5), [newest, oldest]);
+        assert_eq!(past_runs(&path, "aaaaaaaa", 1), [newest]);
+        assert_eq!(past_runs(&path, "bbbbbbbb", 5), [PastRun { exit: 0, cut: true, ran: 9.0 }]);
+        assert_eq!(past_runs(&path, "cccccccc", 5), []);
         std::fs::remove_dir_all(&directory).unwrap();
     }
 }

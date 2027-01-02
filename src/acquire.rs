@@ -9,13 +9,11 @@ use crate::config::Policy;
 use crate::message::say;
 use crate::model::{DirKey, JobId, Lane, QueueId, ResourceName, SlotIndex, SlotNeed, TicketName};
 use crate::policy::{
-    Decision, Machine, Pace, QueueView, ResourceView, SlotState, TicketStep, Turn, View, Waiter, decide, gate,
+    Decision, Machine, QueueView, ResourceView, SlotState, TicketStep, Turn, View, Waiter, decide, gate, pause_behind,
 };
 use crate::store::{LockState, Observer, Store, Ticket, clear_holder, write_extra_start};
 use crate::sys;
 
-const FAST_LOOK: Duration = Duration::from_millis(50);
-const SLOW_LOOK: Duration = Duration::from_secs(1);
 /// A nested job that waited this long while no slot changed hands may be waiting for a job that waits for it.
 const STALLED_LOAN: Duration = Duration::from_secs(600);
 
@@ -144,7 +142,7 @@ pub fn acquire(store: &Store, policy: &Policy, want: &Want) -> io::Result<Acquir
             held_seconds += last_look.elapsed().as_secs_f64();
         }
         last_look = Instant::now();
-        let pace = match decide(&view, &me, policy) {
+        let pause = match decide(&view, &me, policy) {
             Decision::Try { loan, slots, turn } => {
                 let taken = take(store, policy, &me, &mut observer, lender.filter(|_| loan), &slots, turn);
                 if let Some((held, turn)) = taken.or_else(|error| trouble.note(error).map(|()| None))? {
@@ -167,14 +165,15 @@ pub fn acquire(store: &Store, policy: &Policy, want: &Want) -> io::Result<Acquir
                 if want.slot != SlotNeed::Shared && lane_ticket.is_none() {
                     publish(&mut me, &mut lane_ticket).or_else(|error| trouble.note(error))?;
                 }
-                Pace::Fast
+                // Another process was faster, and may have left the next free slot to this one.
+                pause_behind(0)
             }
             Decision::Wait { lane_ticket: TicketStep::Keep | TicketStep::Withdraw, .. }
                 if !want.may_wait_for_resources && !resources_are_free(&view) =>
             {
                 return Err(io::Error::new(ErrorKind::WouldBlock, busy_message(want)));
             }
-            Decision::Wait { pace, lane_ticket: step } => {
+            Decision::Wait { pause, lane_ticket: step } => {
                 match step {
                     TicketStep::Keep => {}
                     TicketStep::Publish => {
@@ -185,7 +184,7 @@ pub fn acquire(store: &Store, policy: &Policy, want: &Want) -> io::Result<Acquir
                         me.lane_ticket = None;
                     }
                 }
-                pace
+                pause
             }
         };
         if !told {
@@ -207,10 +206,7 @@ pub fn acquire(store: &Store, policy: &Policy, want: &Want) -> io::Result<Acquir
                 "waited 10 minutes for the slot of the job around this one while no slot changed hands: if that job waits for this one, neither can go on",
             );
         }
-        std::thread::sleep(match pace {
-            Pace::Fast => FAST_LOOK,
-            Pace::Slow => SLOW_LOOK,
-        });
+        std::thread::sleep(pause);
     }
 }
 
